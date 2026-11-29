@@ -27,7 +27,7 @@
 {{- $name := include "stf.name" (dict "root" $r "component" $component) -}}
 {{- $unit := default dict (get $r.Values.core.units $component) -}}
 {{- $image := $r.Values.image -}}
-{{- if and (eq $component "app") $unit.image -}}
+{{- if and (or (eq $component "app") (eq $component "api")) $unit.image -}}
 {{- $image = $unit.image -}}
 {{- end -}}
 {{- $triproxy := hasPrefix "triproxy-" $component -}}

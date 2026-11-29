@@ -8,8 +8,14 @@ export interface Target {
 }
 
 export interface Access {
+  list(token: string, signal?: AbortSignal): Promise<AdbDevice[]>
   open(token: string, serial: string, signal?: AbortSignal): Promise<Target>
   check(token: string, target: Target, signal?: AbortSignal): Promise<void>
+}
+
+export interface AdbDevice {
+  serial: string
+  name: string
 }
 
 export interface GatewaySession {

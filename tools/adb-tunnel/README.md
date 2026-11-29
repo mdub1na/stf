@@ -1,10 +1,10 @@
-# STF Utils and secure Remote ADB gateway
+# STF CLI and secure remote ADB gateway
 
-`stf utils` is the farm user's command-line toolbox. Its first command,
-`stf utils adb connect`, connects an Android device already occupied by your STF
-account to the ordinary local ADB server used by Android Studio. A foreground
-client forwards one ADB transport over verified HTTPS/WebSocket. STF's screen
-connection remains independent.
+`stc` is the command-line client for Smartphone Test Farm. On macOS,
+`stc auth login` verifies a personal access token and saves the login in Keychain.
+The `stc adb connect` prototype forwards one occupied Android device to the local
+ADB server used by Android Studio over HTTPS and WebSocket. The STF screen
+connection runs separately.
 
 This is an opt-in prototype. No public route or workload is enabled by adding
 these files. A physical Galaxy A55 has passed the controlled validation below;
@@ -12,11 +12,12 @@ public-ingress deployment and Android Studio GUI validation remain pending.
 
 ## Requirements
 
-- Node.js 22.18 or newer on the workstation and gateway.
-- The same Android SDK `adb` executable used by Android Studio.
-- An STF personal access token and an Android device occupied by that account.
-- The workstation's **public** ADB key registered in STF. Keep its private key on
-  the workstation. The prototype does not register keys or approve devices.
+- Node.js 22.18 or newer when running from source.
+- An STF personal access token. The `stc auth` commands require macOS Keychain.
+- For remote ADB, the Android SDK `adb` executable used by Android Studio and an
+  Android device occupied by the same STF account.
+- For remote ADB, the workstation's **public** ADB key registered in STF.
+  Keep its private key on the workstation.
 - A gateway in the provider network, behind an HTTPS ingress with a valid
   certificate. The gateway needs outbound HTTPS access to the configured STF API.
 
@@ -26,18 +27,30 @@ Install only the standalone prototype's dependency:
 npm --prefix tools/adb-tunnel ci --omit=optional --ignore-scripts --no-audit --no-fund
 ```
 
-The client package is named `stf-utils` for Homebrew and supplies the `stf`
-executable. Use `stf utils --help` for the user-command namespace; additional farm
-commands can be added there. Homebrew release archives, checksums, generated
-formulae and local-tap verification are described in the
-[packaging guide](packaging/README.md). These release files are prepared here;
-there is no published Homebrew tap or release to install yet.
+The Homebrew formula `stc` installs the `stc` command alongside the farm server's
+`stf` command. For release archives, formula generation and a local tap, see the
+[packaging guide](packaging/README.md). A public tap and release are pending.
 
-From a development checkout, `node tools/adb-tunnel/stf.mts utils --help` and
-`npm run utils -- --help` work without installing the full STF server. The
-repository's existing `bin/stf` also dispatches the `utils` namespace while
-retaining server commands such as `provider`, `api` and `app`. Homebrew linking
-must not overwrite another installed `stf` executable.
+From a development checkout, run `npm run stc -- --help` or
+`node tools/adb-tunnel/stc.mts --help`.
+
+## Sign in on macOS
+
+Create a personal access token in STF account settings. Then enter the farm's
+HTTPS address and paste the token when `stc` prompts for it. The terminal hides
+what you type and paste into the prompt.
+
+```sh
+stc auth login --server https://stf.finservice.tech
+stc auth status
+stc auth logout
+```
+
+Login checks the token against the farm's `/api/v1/user` endpoint and stores one
+active login in the macOS Keychain. A successful login replaces the previous
+login. `stc auth status` checks the saved token against the farm again. `stc auth
+logout` removes the saved login from this Mac. To revoke the token itself,
+delete it in STF account settings.
 
 ## Gateway
 
@@ -76,29 +89,25 @@ An endpoint's public hostname is **not** used as a dial destination: the gateway
 looks up the provider's configured host and verifies the returned bridge port
 against its allowlist. Device-to-port assignments can change after restart.
 
-## Workstation
+## List and connect devices
 
-Create a personal access token in STF settings. Store it in a file owned by the
-current user with mode `0600` on POSIX; use a user-private ACL on Windows. Supply
-the token through that file, not a command argument or a URL. The prototype
-checks POSIX owner/mode and rejects symbolic-link token files. It does not yet
-integrate with the OS keychain. `STF_ACCESS_TOKEN` is also supported for controlled
-environments, but private token files are preferable for interactive use.
-
-Occupy the phone in STF, then run:
+After signing in and occupying a phone in STF, run:
 
 ```sh
-stf utils adb connect DEVICE_SERIAL \
-  --server https://stf.finservice.tech \
-  --token-file /private/path/stf-access-token \
-  --adb /path/to/Android/sdk/platform-tools/adb
+stc adb list
+stc adb connect DEVICE_SERIAL
 ```
 
-The command above assumes that the gateway HTTPS route has been enabled by the
-operator. From source, replace `stf` with `node tools/adb-tunnel/stf.mts` and keep
-`utils adb connect ...`. The public STF endpoint does not gain this route
-automatically. The local port-forward/TLS helper used in the physical test is a
-separate development harness, not the Homebrew client.
+Both commands read the farm and token from Keychain and use the farm's HTTPS
+gateway route. The list shows online, ready Android devices reserved by your account
+with an eligible provider route. Use `--adb /path/to/platform-tools/adb` to
+select the SDK executable used by Android Studio. From source, replace `stc`
+with `node tools/adb-tunnel/stc.mts`.
+
+The STF card shows **ADB** while the gateway has an attached tunnel. With
+`STF_ADB_TUNNEL_GATEWAY_URL` configured on the STF app, the browser refreshes
+this status automatically. The app uses the private gateway origin and returns
+status to the device owner and administrators who can see the device.
 
 The CLI requests a session, establishes WSS with certificate/hostname validation,
 opens a random `127.0.0.1` port and calls the SDK's ordinary
@@ -112,7 +121,9 @@ workstation, like the local ADB server itself.
 `--local-port PORT` requests a particular loopback port. Multiple invocations
 can connect different phones using separate local ports. `--ca-file CA.pem`
 trusts a private/test CA while retaining hostname verification. `--help` lists
-the options. There is no background daemon or automatic installation.
+the options. For controlled environments, `stc adb connect` also supports an
+explicit `--server` with `--token-file` (a `0600` file owned by the current user
+on POSIX) or the `STF_ACCESS_TOKEN` environment variable.
 
 ## Session and access behavior
 

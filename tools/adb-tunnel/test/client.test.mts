@@ -9,7 +9,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {after, before, describe, it} from 'node:test'
 import WebSocket, {WebSocketServer} from 'ws'
-import {connectTunnel} from '../client.mts'
+import {connectTunnel, listAdbDevices} from '../client.mts'
 import type {ConnectTunnelOptions, TunnelConnection} from '../client.mts'
 
 const accessToken = 'test-access-secret-unique'
@@ -49,6 +49,7 @@ async function fixture(options: {
   onStream?: (stream: WebSocket) => void
   ticketMs?: number
   sessionMs?: number
+  deviceList?: unknown
 } = {}) {
   const calls: Array<{method: string, url: string, authorization: string}> = []
   const sockets: net.Socket[] = []
@@ -68,6 +69,10 @@ async function fixture(options: {
     }
     if (options.redirect) {
       response.writeHead(307, {Location: `https://unexpected.invalid/?token=${accessToken}`}).end()
+      return
+    }
+    if (request.method === 'GET') {
+      response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify(options.deviceList))
       return
     }
     let body = ''
@@ -138,6 +143,47 @@ async function fixture(options: {
     }
   }
 }
+
+describe('STF ADB device list client', () => {
+  it('uses verified HTTPS and emits only printable device details', async () => {
+    const server = await fixture({tls: 'valid', deviceList: {devices: [
+      {serial: 'PHONE', name: 'Galaxy\nFold\x1b', ignoredToken: accessToken}
+    ]}})
+    try {
+      const options = {server: server.clientOptions.server, token: accessToken}
+      await assert.rejects(listAdbDevices(options), /verified connection/)
+      assert.deepEqual(server.calls, [])
+      const devices = await listAdbDevices({...options, caFile: join(directory, 'valid.pem')})
+      assert.deepEqual(devices, [{serial: 'PHONE', name: 'Galaxy Fold'}])
+      assert.deepEqual(server.calls, [{method: 'GET', url: '/adb-tunnel/v1/devices',
+        authorization: `Bearer ${accessToken}`}])
+      assert.deepEqual(server.adbCalls, [])
+    }
+    finally {
+      await server.close()
+    }
+  })
+
+  it('rejects redirects and malformed serials without including secret response values', async () => {
+    const redirected = await fixture({redirect: true})
+    const malformed = await fixture({deviceList: {devices: [{serial: 'serial\tspoof', name: accessToken}]}})
+    try {
+      for (const [server, error] of [[redirected, /HTTP 307/],
+        [malformed, /Invalid STF gateway device list/]] as const) {
+        await assert.rejects(listAdbDevices({server: server.clientOptions.server, token: accessToken}),
+          failure => {
+            assert.match((failure as Error).message, error)
+            assert.doesNotMatch((failure as Error).message, new RegExp(accessToken))
+            return true
+          })
+        assert.equal(server.calls.length, 1)
+      }
+    }
+    finally {
+      await Promise.all([redirected.close(), malformed.close()])
+    }
+  })
+})
 
 describe('STF ADB tunnel client', () => {
   it('opens the verified stream before binding and cancels an unfinished bind promptly', async t => {

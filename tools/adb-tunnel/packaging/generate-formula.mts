@@ -7,18 +7,18 @@ import type {ReleaseManifest} from './build-release.mts'
 
 export async function generateFormula(options: {artifact: string, out: string, url?: string, homepage?: string}): Promise<string> {
   const artifact = resolve(options.artifact)
-  const match = /^stf-utils-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/.exec(basename(artifact))
-  if (!match) throw new Error('Provide a versioned STF utilities release artifact')
+  const match = /^stc-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/.exec(basename(artifact))
+  if (!match) throw new Error('Provide a versioned stc release artifact')
   const version = match[1]!
   const bytes = await readFile(artifact)
-  const manifest: ReleaseManifest = JSON.parse(await readFile(join(dirname(artifact), `stf-utils-${version}.manifest.json`), 'utf8'))
+  const manifest: ReleaseManifest = JSON.parse(await readFile(join(dirname(artifact), `stc-${version}.manifest.json`), 'utf8'))
   if (manifest.version !== version || manifest.artifact !== basename(artifact) || sha256(bytes) !== manifest.sha256) {
     throw new Error('Release artifact and manifest do not match')
   }
-  const files = unpackRelease(bytes, `stf-utils-${version}`)
+  const files = unpackRelease(bytes, `stc-${version}`)
   const pkg = JSON.parse(files.find(file => file.path === 'package.json')!.data.toString('utf8'))
-  if (pkg.name !== '@finservice/stf-utils' || pkg.version !== version || pkg.bin?.stf !== 'stf.mts') {
-    throw new Error('Release archive is not the STF utilities client')
+  if (pkg.name !== '@finservice/stc' || pkg.version !== version || pkg.bin?.stc !== 'stc.mts') {
+    throw new Error('Release archive does not contain the expected stc package')
   }
   const url = new URL(options.url ?? pathToFileURL(artifact).href)
   const homepage = new URL(options.homepage ?? 'https://github.com/mdub1na/stf')
@@ -27,7 +27,7 @@ export async function generateFormula(options: {artifact: string, out: string, u
     throw new Error('Formula needs a credential-free HTTPS URL or a local file URL')
   }
   if (url.protocol === 'file:' && fileURLToPath(url) !== artifact) throw new Error('Local formula URL must name the verified artifact')
-  const template = await readFile(new URL('./stf-utils.rb.in', import.meta.url), 'utf8')
+  const template = await readFile(new URL('./stc.rb.in', import.meta.url), 'utf8')
   const replacements: Record<string, string> = {
     HOMEPAGE: homepage.href, DOWNLOAD_URL: url.href, VERSION: version, SHA256: manifest.sha256
   }
@@ -42,7 +42,7 @@ async function main() {
   const {values} = parseArgs({options: {
     artifact: {type: 'string'}, out: {type: 'string'}, url: {type: 'string'}, homepage: {type: 'string'}
   }})
-  if (!values.artifact || !values.out) throw new Error('Provide --artifact and --out Formula/stf-utils.rb')
+  if (!values.artifact || !values.out) throw new Error('Provide --artifact and --out Formula/stc.rb')
   await generateFormula({artifact: values.artifact, out: values.out,
     ...(values.url ? {url: values.url} : {}), ...(values.homepage ? {homepage: values.homepage} : {})})
   process.stdout.write('Formula generated from verified release bytes.\n')

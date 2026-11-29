@@ -8,7 +8,10 @@ import {archiveFiles, sha256} from './archive.mts'
 import type {ArchiveFile} from './archive.mts'
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const runtime = ['stf.mts', 'cli.mts', 'client.mts', 'types.mts', 'package.json', 'package-lock.json', 'LICENSE', 'README.md']
+const runtime = [
+  'stc.mts', 'cli.mts', 'auth.mts', 'keychain.mts', 'token-input.mts', 'client.mts', 'types.mts',
+  'package.json', 'package-lock.json', 'LICENSE', 'README.md'
+]
 export interface ReleaseManifest {
   name: string
   version: string
@@ -23,14 +26,14 @@ export async function buildRelease(options: {out: string, source?: string, offli
   const source = resolve(options.source ?? packageDirectory)
   const pkg = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
   const lock = JSON.parse(await readFile(join(source, 'package-lock.json'), 'utf8'))
-  if (pkg.name !== '@finservice/stf-utils' || pkg.private !== true ||
+  if (pkg.name !== '@finservice/stc' || pkg.private !== true ||
       !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(pkg.version) ||
-      pkg.bin?.stf !== 'stf.mts' || pkg.engines?.node !== '>=22.18.0' ||
+      pkg.bin?.stc !== 'stc.mts' || pkg.engines?.node !== '>=22.18.0' ||
       JSON.stringify(pkg.dependencies) !== JSON.stringify({ws: '8.22.0'}) ||
       lock.name !== pkg.name || lock.version !== pkg.version || lock.packages?.['node_modules/ws']?.version !== '8.22.0') {
     throw new Error('Client package or lockfile does not match the release contract')
   }
-  const stage = await mkdtemp(join(tmpdir(), 'stf-utils-build-'))
+  const stage = await mkdtemp(join(tmpdir(), 'stc-build-'))
   try {
     for (const file of runtime) {
       if (!(await lstat(join(source, file))).isFile()) throw new Error('Release sources must be regular files')
@@ -44,7 +47,7 @@ export async function buildRelease(options: {out: string, source?: string, offli
     const ws = JSON.parse(await readFile(join(stage, 'node_modules/ws/package.json'), 'utf8'))
     if (ws.version !== '8.22.0') throw new Error('Incorrect WebSocket dependency')
     const files: ArchiveFile[] = []
-    for (const path of runtime) files.push({path, data: await readFile(join(stage, path)), executable: path === 'stf.mts'})
+    for (const path of runtime) files.push({path, data: await readFile(join(stage, path)), executable: path === 'stc.mts'})
     const collect = async(directory: string) => {
       for (const name of (await readdir(join(stage, directory))).sort()) {
         const path = `${directory}/${name}`
@@ -55,8 +58,8 @@ export async function buildRelease(options: {out: string, source?: string, offli
       }
     }
     await collect('node_modules/ws')
-    const artifact = `stf-utils-${pkg.version}.tar.gz`
-    const archive = archiveFiles(`stf-utils-${pkg.version}`, files)
+    const artifact = `stc-${pkg.version}.tar.gz`
+    const archive = archiveFiles(`stc-${pkg.version}`, files)
     const manifest: ReleaseManifest = {
       name: pkg.name, version: pkg.version, artifact, sha256: sha256(archive), node: pkg.engines.node,
       dependencies: {ws: ws.version},
@@ -65,7 +68,7 @@ export async function buildRelease(options: {out: string, source?: string, offli
     await mkdir(options.out, {recursive: true})
     await writeFile(join(options.out, artifact), archive, {flag: 'wx'})
     await writeFile(join(options.out, artifact + '.sha256'), `${manifest.sha256}  ${artifact}\n`, {flag: 'wx'})
-    await writeFile(join(options.out, `stf-utils-${pkg.version}.manifest.json`), JSON.stringify(manifest, null, 2) + '\n', {flag: 'wx'})
+    await writeFile(join(options.out, `stc-${pkg.version}.manifest.json`), JSON.stringify(manifest, null, 2) + '\n', {flag: 'wx'})
     return manifest
   }
   finally {
@@ -81,5 +84,5 @@ async function main() {
   process.stdout.write(JSON.stringify({artifact: manifest.artifact, sha256: manifest.sha256, version: manifest.version}) + '\n')
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(() => { process.stderr.write('STF utilities release build failed; verify the pinned client sources and npm dependency availability.\n'); process.exitCode = 1 })
+  main().catch(() => { process.stderr.write('STF CLI release build failed. Verify the pinned client sources and npm dependency availability.\n'); process.exitCode = 1 })
 }

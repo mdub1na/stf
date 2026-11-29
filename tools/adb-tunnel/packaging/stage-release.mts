@@ -10,14 +10,14 @@ const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'"
 /** Local smoke installation only: requires a new prefix and never registers a tap. */
 export async function stageRelease(options: {artifact: string, prefix: string, node?: string}): Promise<string> {
   const artifact = resolve(options.artifact)
-  const version = /^stf-utils-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/.exec(basename(artifact))?.[1]
-  if (!version) throw new Error('Provide a versioned STF utilities archive')
-  const manifest: ReleaseManifest = JSON.parse(await readFile(join(dirname(artifact), `stf-utils-${version}.manifest.json`), 'utf8'))
+  const version = /^stc-([0-9]+\.[0-9]+\.[0-9]+)\.tar\.gz$/.exec(basename(artifact))?.[1]
+  if (!version) throw new Error('Provide a versioned stc release archive')
+  const manifest: ReleaseManifest = JSON.parse(await readFile(join(dirname(artifact), `stc-${version}.manifest.json`), 'utf8'))
   const bytes = await readFile(artifact)
   if (manifest.version !== version || manifest.artifact !== basename(artifact) || sha256(bytes) !== manifest.sha256) {
     throw new Error('Release artifact and manifest do not match')
   }
-  const files = unpackRelease(bytes, `stf-utils-${version}`)
+  const files = unpackRelease(bytes, `stc-${version}`)
   if (files.length !== manifest.files.length || files.some(file =>
     !manifest.files.some(expected => expected.path === file.path && expected.sha256 === sha256(file.data)))) {
     throw new Error('Release files do not match the manifest')
@@ -31,8 +31,8 @@ export async function stageRelease(options: {artifact: string, prefix: string, n
       await writeFile(target, file.data, {flag: 'wx', mode: file.executable ? 0o755 : 0o644})
     }
     await mkdir(join(prefix, 'bin'))
-    const executable = join(prefix, 'bin/stf')
-    await writeFile(executable, `#!/bin/sh\nexec ${quote(options.node ?? process.execPath)} ${quote(join(prefix, 'libexec/stf.mts'))} "$@"\n`, {flag: 'wx', mode: 0o755})
+    const executable = join(prefix, 'bin/stc')
+    await writeFile(executable, `#!/bin/sh\nexec ${quote(options.node ?? process.execPath)} ${quote(join(prefix, 'libexec/stc.mts'))} "$@"\n`, {flag: 'wx', mode: 0o755})
     await chmod(executable, 0o755)
     return executable
   }

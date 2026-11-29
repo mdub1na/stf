@@ -10,13 +10,16 @@ import {
   , IconX
 } from '@tabler/icons-react'
 import type {Device} from '@/core/devices/types'
+import {useActiveAdbTunnels} from '@/core/devices/adb-tunnels'
 import {isAutomated} from '@/core/devices/enhance'
 import {useTranslation} from '@/core/i18n'
 import type {DeviceActions} from './use-device-actions'
 import classes from './DeviceControlPanel.module.css'
+import {AdbTunnelBadge} from '@/ui/AdbTunnelBadge'
 import {DeviceImage} from '@/ui/DeviceImage'
 
 function DeviceNameMenu({device, actions}: {device: Device, actions: DeviceActions}) {
+  const activeAdbSerials = useActiveAdbTunnels()
   const {groupDevices} = actions
   const hasGroup = groupDevices.length > 0
 
@@ -26,6 +29,7 @@ function DeviceNameMenu({device, actions}: {device: Device, actions: DeviceActio
         <UnstyledButton className={`${classes.deviceName} stf-vnc-device-name unselectable`}>
           <DeviceImage w={36} h={24} className={classes.deviceImage} src={device.enhancedImage24} alt='' />
           <Text size='sm' fw={600} truncate className='device-name-text'>{device.enhancedName}</Text>
+          <AdbTunnelBadge device={device} active={activeAdbSerials.has(device.serial)} />
           {hasGroup && <IconChevronDown size={14} className='caret' />}
         </UnstyledButton>
       </Menu.Target>

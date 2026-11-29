@@ -10,7 +10,7 @@ import {join} from 'node:path'
 import {test} from 'node:test'
 
 import {StfAccess} from '../access.mts'
-import {connectTunnel} from '../client.mts'
+import {connectTunnel, listAdbDevices} from '../client.mts'
 import {createGateway} from '../gateway.mts'
 
 function packet(command: string, arg0: number, arg1: number, value = ''): Buffer {
@@ -31,7 +31,7 @@ async function listen(server: net.Server): Promise<number> {
   return (server.address() as net.AddressInfo).port
 }
 
-test('CLI → verified HTTPS/WSS → gateway → STF API authorization → ADB, then revoke',
+test('CLI lists and connects through verified HTTPS/WSS, then the STF API revokes access',
   {timeout: 15000}, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'stf-adb-https-'))
     t.after(() => rm(directory, {recursive: true, force: true}))
@@ -83,13 +83,25 @@ test('CLI → verified HTTPS/WSS → gateway → STF API authorization → ADB, 
         return
       }
       const device = {
-        serial: 'ANDROID-FIXTURE', platform: 'Android', present: true, ready: true
+        serial: 'ANDROID-FIXTURE', marketName: 'Fixture phone', platform: 'Android', present: true, status: 3, ready: true
       , owner: {email: 'developer@example.test', group: 'user-group'}
       , channel: 'device-worker', provider: {name: 'fixture-provider', channel: 'provider-worker'}
       , remoteConnect: state.started, remoteConnectUrl: `stf.example.test:${backendPort}`
       }
-      const data = request.url === '/api/v1/user' ? {user: {email: device.owner.email}} :
-        request.method === 'POST' ? (state.started = true, {remoteConnectUrl: device.remoteConnectUrl}) : {device}
+      let data: object
+      if (request.url === '/api/v1/user') {
+        data = {user: {email: device.owner.email}}
+      }
+      else if (request.url?.startsWith('/api/v1/user/devices?fields=')) {
+        data = {devices: [device]}
+      }
+      else if (request.method === 'POST') {
+        state.started = true
+        data = {remoteConnectUrl: device.remoteConnectUrl}
+      }
+      else {
+        data = {device}
+      }
       response.end(JSON.stringify({success: true, ...data}))
     })
     const apiPort = await listen(api)
@@ -120,11 +132,17 @@ test('CLI → verified HTTPS/WSS → gateway → STF API authorization → ADB, 
       await new Promise<void>(resolve => frontend.close(() => resolve()))
     })
 
+    const caFile = join(directory, 'cert.pem')
+    assert.deepEqual(await listAdbDevices({server, token, caFile}), [
+      {serial: 'ANDROID-FIXTURE', name: 'Fixture phone'}
+    ])
+    assert.equal(state.started, false)
+
     let local: net.Socket | undefined
     const received: Buffer[] = []
     const calls: string[][] = []
     const tunnel = await connectTunnel({
-      server, serial: 'ANDROID-FIXTURE', token, caFile: join(directory, 'cert.pem')
+      server, serial: 'ANDROID-FIXTURE', token, caFile
     , runAdb: async args => {
         calls.push(args)
         if (args[4] === 'connect') {
@@ -151,7 +169,7 @@ test('CLI → verified HTTPS/WSS → gateway → STF API authorization → ADB, 
     await waitFor(() => Buffer.concat(received).includes(Buffer.from('verified-tunnel\n')))
     assert.deepEqual(backendPackets, ['CNXN', 'OPEN'])
     assert.equal(state.started, true)
-    assert.ok(state.apiChecks >= 7)
+    assert.ok(state.apiChecks >= 9)
     state.owned = false
     await lost
     assert.ok(calls.some(args => args[4] === 'disconnect' && args[5] === tunnel.endpoint))

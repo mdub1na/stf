@@ -16,6 +16,21 @@ configMapGenerator:
     files:
       - gateway.json
 
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: stf-app
+      spec:
+        template:
+          spec:
+            containers:
+              - name: stf-app
+                env:
+                  - name: STF_ADB_TUNNEL_GATEWAY_URL
+                    value: http://stf-adb-gateway:8080
+
 images:
   - name: stf-adb-gateway
     newName: ghcr.io/mdub1na/stf-adb-gateway

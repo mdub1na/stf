@@ -21,8 +21,8 @@ python3 kuber/scripts/check-adb-pilot.py
 ```
 
 The validation script uses only `kubectl kustomize`, without cluster access. It
-renders the current GitLab overlay and the inactive pilot, proves that existing
-STF objects remain unchanged, checks the four gateway resources and prevents an
+renders the current GitLab overlay and the inactive pilot, checks the four
+gateway resources and the single `stf-app` environment setting, and prevents an
 Application switch while the pilot image is unpinned. It does not validate live
 admission policies, network reachability or ingress behavior.
 
@@ -62,9 +62,10 @@ Only after a separate rollout authorization and a successful published build:
 2. In the pilot `kustomization.yaml`, remove `newTag` and set `digest` to that
    verified `sha256:...` value. Review this image pin as an ordinary GitOps change.
 3. Run the offline render check and review the full resulting diff. The pilot
-   adds only a ConfigMap, Deployment, ClusterIP Service and separate Ingress.
-   The ConfigMap contains trusted provider DNS names and explicit per-device ADB
-   ports; it contains no user access token or shared session secret.
+   adds a ConfigMap, Deployment, ClusterIP Service and separate Ingress, and
+   sets `STF_ADB_TUNNEL_GATEWAY_URL` on `stf-app`. Use an app image that supports
+   that setting to enable the badge. The gateway ConfigMap contains trusted
+   provider DNS names and explicit per-device ADB ports.
 4. From the intended provider network, verify DNS and HTTPS reachability to
    `https://stf.finservice.tech` with normal certificate validation, plus TCP
    access to the configured device bridges. Public-DNS/hairpin reachability from
@@ -92,21 +93,24 @@ The separate Ingress exposes `/adb-tunnel/` only on `websecure` using the existi
 and WebSocket Upgrade intact. Do not attach browser-login middleware, strip the
 prefix, redirect to GitLab OAuth or log Authorization headers. The internal
 plain HTTP listener remains behind the ClusterIP; no raw ADB port, NodePort or
-shared farm ADB server port `5037` is published. `/healthz` is used by pod probes
-and has no separate public route.
+shared farm ADB server port `5037` is published. Keep `/healthz` and
+`/internal/v1/active` on the private listener. The STF app reads the active
+snapshot over the ClusterIP and exposes a filtered view through its existing
+browser session authentication.
 
 Before calling the pilot available, verify certificate/hostname validation and
 the actual external ingress from a workstation without the previous local TLS
 frontend or Kubernetes port-forward. Use the developer's own STF token, public
-ADB key and occupied Android device. Run/install, Logcat, a real Android Studio
-breakpoint, simultaneous STF screen, release while attached and revocation of a
-dedicated disposable token are the acceptance checks. Record WAN transfer
+ADB key and occupied Android device. Run `stc adb list` and `stc adb connect`
+after `stc auth login`. Check that the ADB badge appears while attached and
+clears after disconnect, release or token revocation. Run/install, Logcat, a real Android Studio
+breakpoint and simultaneous STF screen are also part of acceptance. Record WAN transfer
 behavior with a representative APK. Existing local-device and JDI results do not
 replace these public-ingress and GUI checks.
 
 Rollback switches the Application back to its recorded `stf-gitlab` source and
-manually synchronizes removal of only the pilot gateway objects. Verify the Argo
-prune diff before approving it; existing STF resources must stay unchanged.
+manually synchronizes removal of the pilot gateway objects and the `stf-app`
+gateway setting. Verify the Argo prune diff before approving it.
 Terminate pilot streams, preserve the normal ADB server and release only devices
 reserved for the test. The user's browser login and existing screen routes are
 independent of this gateway.

@@ -6,17 +6,19 @@ import {dirname, join, resolve} from 'node:path'
 import {after, before, describe, it} from 'node:test'
 import {fileURLToPath} from 'node:url'
 import {promisify} from 'node:util'
+import {main} from '../cli.mts'
+import type {ConnectTunnelOptions, listAdbDevices as listDevices} from '../client.mts'
 
 const execFileAsync = promisify(execFile)
 const packagePath = fileURLToPath(new URL('..', import.meta.url))
-const stf = join(packagePath, 'stf.mts')
+const stc = join(packagePath, 'stc.mts')
 const cli = join(packagePath, 'cli.mts')
 const repositoryPath = resolve(packagePath, '../..')
 const secret = 'namespace-test-token-must-not-appear'
 let temporary: string
 
 before(async () => {
-  temporary = await mkdtemp(join(tmpdir(), 'stf-utils-cli-'))
+  temporary = await mkdtemp(join(tmpdir(), 'stc-cli-'))
 })
 
 after(async () => {
@@ -56,33 +58,38 @@ async function npmCli(): Promise<string> {
   throw new Error('npm CLI is required to verify the standalone package contents')
 }
 
-describe('stf utils command namespace and standalone package', () => {
+describe('STF CLI command namespace and standalone package', () => {
   it('provides help at each public namespace level without requiring credentials or an SDK', async () => {
-    for (const args of [[], ['--help'], ['utils'], ['utils', '--help'],
-      ['utils', 'adb'], ['utils', 'adb', '--help'], ['utils', 'adb', 'connect', '--help']]) {
-      const result = await command(stf, args)
+    for (const args of [[], ['--help'], ['auth'], ['auth', '--help'], ['auth', 'login', '--help'],
+      ['auth', 'status', '--help'], ['auth', 'logout', '--help'], ['adb'], ['adb', '--help'],
+      ['adb', 'list', '--help'],
+      ['adb', 'connect', '--help']]) {
+      const result = await command(stc, args)
       assert.equal(result.code, 0, result.stderr)
-      assert.match(result.stdout, /stf utils adb/)
+      assert.match(result.stdout, /^Usage:\s+stc /)
       assert.equal(result.stderr, '')
-      assert.doesNotMatch(result.stdout, /stf-adb/)
+      assert.doesNotMatch(result.stdout, /stf utils/)
       assert.doesNotMatch(result.stdout, new RegExp(secret))
     }
   })
 
-  it('prints the version of the installed utilities package', async () => {
+  it('prints the version of the installed CLI package', async () => {
     const metadata = JSON.parse(await readFile(join(packagePath, 'package.json'), 'utf8'))
-    const result = await command(stf, ['--version'])
+    const result = await command(stc, ['--version'])
     assert.equal(result.code, 0, result.stderr)
     assert.equal(result.stdout, `${metadata.version}\n`)
   })
 
   it('rejects unknown namespaces, unsafe options, and missing arguments without echoing values', async () => {
-    for (const args of [[secret], ['utils', secret], ['utils', 'adb', secret],
-      ['utils', 'adb', 'connect'],
-      ['utils', 'adb', 'connect', 'PHONE', '--token', secret],
-      ['utils', 'adb', 'connect', 'PHONE', '--insecure', '--help'],
-      ['utils', 'adb', 'connect', 'PHONE', '--server', 'https://stf.invalid', '--local-port', '2.5']]) {
-      const result = await command(stf, args)
+    for (const args of [[secret], ['auth', secret], ['adb', secret], ['adb', 'connect'],
+      ['auth', 'login'], ['auth', 'login', '--server', 'https://stf.invalid', '--token', secret],
+      ['auth', 'status', '--server', secret], ['auth', 'logout', secret],
+      ['adb', 'list', secret], ['adb', 'list', '--server', secret],
+      ['adb', 'connect', 'PHONE', '--token-file', secret],
+      ['adb', 'connect', 'PHONE', '--token', secret],
+      ['adb', 'connect', 'PHONE', '--insecure', '--help'],
+      ['adb', 'connect', 'PHONE', '--server', 'https://stf.invalid', '--local-port', '2.5']]) {
+      const result = await command(stc, args)
       assert.equal(result.code, 1)
       assert.equal(result.stdout, '')
       assert.ok(result.stderr.length > 0)
@@ -96,50 +103,116 @@ describe('stf utils command namespace and standalone package', () => {
       `process.argv = ['node', 'ignored', '${secret}'];
        const cli = await import(${JSON.stringify(new URL('../cli.mts', import.meta.url).href)});
        process.stdout.write('IMPORTED_ONLY\\n');
-       await cli.main(['utils', 'adb', '--help']);`], {timeout: 5000})
+       await cli.main(['adb', '--help']);`], {timeout: 5000})
     assert.equal(stderr, '')
-    assert.match(stdout, /^IMPORTED_ONLY\nUsage: stf utils adb/)
+    assert.match(stdout, /^IMPORTED_ONLY\nUsage: stc adb/)
     assert.doesNotMatch(stdout, new RegExp(secret))
   })
 
   it('retains the direct module connect form only for internal verification scripts', async () => {
     const internal = await command(cli, ['connect', '--help'])
     assert.equal(internal.code, 0, internal.stderr)
-    assert.match(internal.stdout, /stf utils adb connect SERIAL/)
-    const installed = await command(stf, ['connect', '--help'])
+    assert.match(internal.stdout, /stc adb connect SERIAL/)
+    const installed = await command(stc, ['connect', '--help'])
     assert.equal(installed.code, 1)
     assert.match(installed.stderr, /Unknown command/)
   })
 
-  it('dispatches root bin/stf utils without loading server bootstrap or compiled/native modules', async () => {
+  it('lists devices using only the saved farm and token', async t => {
+    const login = {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
+    const readLogin = t.mock.fn(async () => login)
+    const listAdbDevices = t.mock.fn<typeof listDevices>(async () =>
+      [{serial: 'ANDROID-1', name: 'Galaxy Fold'}])
+    const print = t.mock.fn<(message: string) => void>()
+    await main(['adb', 'list', '--ca-file', 'fixture.pem'], {
+      readLogin, listAdbDevices, print,
+      async connectTunnel() {
+        throw new Error('Listing must not open a tunnel')
+      }
+    })
+    assert.equal(readLogin.mock.callCount(), 1)
+    assert.deepEqual(listAdbDevices.mock.calls[0]?.arguments, [
+      {server: login.server, token: secret, caFile: 'fixture.pem'}
+    ])
+    assert.deepEqual(print.mock.calls[0]?.arguments, ['SERIAL\tDEVICE\nANDROID-1\tGalaxy Fold\n'])
+  })
+
+  it('reports an empty list and tells a user without a profile to sign in', async () => {
+    const output: string[] = []
+    const dependencies = {
+      async readLogin() {
+        return {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
+      },
+      async listAdbDevices() {
+        return []
+      },
+      async connectTunnel() {
+        throw new Error('Listing must not open a tunnel')
+      },
+      print: (message: string) => {
+        output.push(message)
+      }
+    }
+    await main(['adb', 'list'], dependencies)
+    assert.match(output[0]!, /No devices are available for ADB/)
+    await assert.rejects(main(['adb', 'list'], {
+      ...dependencies,
+      readLogin: async () => {
+        throw new Error('No STF login is saved. Run stc auth login --server URL.')
+      },
+      listAdbDevices: async () => {
+        assert.fail('Without a login the CLI must not call the gateway')
+      }
+    }), /No STF login is saved.*stc auth login/)
+  })
+
+  it('connects with Keychain by default and keeps explicit manual credentials independent', async t => {
+    const login = {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
+    const readLogin = t.mock.fn(async () => login)
+    const connectTunnel = t.mock.fn(async (_options: ConnectTunnelOptions) => ({
+      serial: 'ANDROID-1', endpoint: '127.0.0.1:5557', sessionId: 'session',
+      closed: Promise.resolve(), async close() {}
+    }))
+    const print = t.mock.fn<(message: string) => void>()
+    const dependencies = {
+      readLogin, connectTunnel, print,
+      async listAdbDevices() {
+        throw new Error('Connecting must not list devices')
+      }
+    }
+    await main(['adb', 'connect', 'ANDROID-1', '--local-port', '5557'], dependencies)
+    await main(['adb', 'connect', 'ANDROID-1', '--server', 'https://other.invalid',
+      '--token-file', 'private.txt'], dependencies)
+    assert.equal(readLogin.mock.callCount(), 1)
+    assert.deepEqual(connectTunnel.mock.calls.map(({arguments: [{signal, ...options}]}) => {
+      assert.ok(signal instanceof AbortSignal)
+      return options
+    }), [
+      {serial: 'ANDROID-1', server: login.server, token: secret, localPort: 5557},
+      {serial: 'ANDROID-1', server: 'https://other.invalid', tokenFile: 'private.txt', localPort: 0}
+    ])
+    assert.match(String(print.mock.calls[0]?.arguments[0]), /Connected ANDROID-1 as 127.0.0.1:5557/)
+    assert.doesNotMatch(JSON.stringify(print.mock.calls), new RegExp(secret))
+  })
+
+  it('keeps the server entry point independent from the standalone CLI', async () => {
     const isolated = join(temporary, 'server-layout')
-    const toolPath = join(isolated, 'tools', 'adb-tunnel')
     await mkdir(join(isolated, 'bin'), {recursive: true})
     await mkdir(join(isolated, 'lib', 'cli'), {recursive: true})
-    await mkdir(join(toolPath, 'node_modules'), {recursive: true})
     await cp(join(repositoryPath, 'bin', 'stf'), join(isolated, 'bin', 'stf'))
     await writeFile(join(isolated, 'lib', 'cli', 'please.js'),
-      "throw new Error('SERVER_BOOTSTRAP_WAS_LOADED')\n")
-    for (const name of ['stf.mts', 'cli.mts', 'client.mts', 'types.mts', 'package.json']) {
-      await cp(join(packagePath, name), join(toolPath, name))
-    }
-    await cp(join(packagePath, 'node_modules', 'ws'), join(toolPath, 'node_modules', 'ws'),
-      {recursive: true})
-    const result = await command(join(isolated, 'bin', 'stf'), ['utils', 'adb', 'connect', '--help'])
+      "process.stdout.write('SERVER_BOOTSTRAP_WAS_LOADED\\n')\n")
+    const result = await command(join(isolated, 'bin', 'stf'), ['local'])
     assert.equal(result.code, 0, result.stderr)
-    assert.match(result.stdout, /stf utils adb connect SERIAL/)
-    assert.equal(result.stderr, '')
-    const existing = await command(join(isolated, 'bin', 'stf'), ['local'])
-    assert.equal(existing.code, 1)
-    assert.match(existing.stderr, /SERVER_BOOTSTRAP_WAS_LOADED/)
+    assert.equal(result.stdout, 'SERVER_BOOTSTRAP_WAS_LOADED\n')
   })
 
   it('packs only the installable client runtime and preserves its locked dependency and bin contract', async () => {
     const metadata = JSON.parse(await readFile(join(packagePath, 'package.json'), 'utf8'))
     const lock = JSON.parse(await readFile(join(packagePath, 'package-lock.json'), 'utf8'))
-    assert.equal(metadata.name, '@finservice/stf-utils')
+    assert.equal(metadata.name, '@finservice/stc')
     assert.equal(metadata.private, true)
-    assert.deepEqual(metadata.bin, {stf: 'stf.mts'})
+    assert.deepEqual(metadata.bin, {stc: 'stc.mts'})
     assert.equal(lock.name, metadata.name)
     assert.equal(lock.packages[''].name, metadata.name)
     assert.deepEqual(lock.packages[''].bin, metadata.bin)
@@ -150,9 +223,9 @@ describe('stf utils command namespace and standalone package', () => {
     {cwd: packagePath, timeout: 15000, maxBuffer: 131072})
     const [packed] = JSON.parse(stdout)
     const names = packed.files.map((file: {path: string}) => file.path).sort()
-    assert.deepEqual(names, ['LICENSE', 'README.md', 'cli.mts', 'client.mts', 'package.json',
-      'stf.mts', 'types.mts'].sort())
+    assert.deepEqual(names, ['LICENSE', 'README.md', 'auth.mts', 'cli.mts', 'client.mts', 'keychain.mts',
+      'package.json', 'stc.mts', 'token-input.mts', 'types.mts'].sort())
     assert.ok(packed.files.find((file: {path: string, mode: number}) =>
-      file.path === 'stf.mts' && (file.mode & 0o111) !== 0), 'installed stf must be executable')
+      file.path === 'stc.mts' && (file.mode & 0o111) !== 0), 'installed stc must be executable')
   })
 })

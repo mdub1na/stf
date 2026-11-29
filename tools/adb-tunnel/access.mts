@@ -2,7 +2,7 @@ import net from 'node:net'
 import {setTimeout as delay} from 'node:timers/promises'
 
 import {HttpError, originUrl} from './types.mts'
-import type {Access, Target} from './types.mts'
+import type {Access, AdbDevice, Target} from './types.mts'
 
 export interface ProviderRoute {
   host: string
@@ -38,7 +38,15 @@ function field(value: ObjectValue, name: string): string {
 }
 
 function validSerial(value: string): boolean {
-  return value.length > 0 && value.length <= 256 && !/[\x00-\x20\x7f/\\?#]/.test(value)
+  return value.length > 0 && value.length <= 256 && value !== '.' && value !== '..' &&
+    !/[\p{Cc}\p{Cf}\s/\\?#]/u.test(value)
+}
+
+function ownedAndroid(device: ObjectValue, email: string): boolean {
+  // The STF API also permits administrators; a tunnel never inherits that ownership bypass.
+  // A worker can still be marked ready when ADB has already gone offline (status 3 is online).
+  return device.platform === 'Android' && device.present === true && device.status === 3 &&
+    device.ready === true && !!device.owner && object(device.owner).email === email
 }
 
 function routePort(address: unknown): number {
@@ -130,45 +138,83 @@ export class StfAccess implements Access {
     }
   }
 
+  async #email(token: string, signal?: AbortSignal): Promise<string> {
+    const profile = await this.#request(token, '/api/v1/user', 'GET', signal)
+    return field(object(profile.user), 'email')
+  }
+
   async #owned(token: string, serial: string, signal?: AbortSignal): Promise<{email: string, device: ObjectValue}> {
     if (!validSerial(serial)) {
       throw new HttpError(400, 'Provide a valid Android device serial')
     }
-    const profile = await this.#request(token, '/api/v1/user', 'GET', signal)
-    const email = field(object(profile.user), 'email')
+    const email = await this.#email(token, signal)
     const response = await this.#request(token, `/api/v1/user/devices/${encodeURIComponent(serial)}`, 'GET', signal)
     const device = object(response.device)
-    // The STF API also permits administrators; a tunnel never inherits that ownership bypass.
-    if (device.serial !== serial || device.platform !== 'Android' || device.present !== true ||
-        device.ready !== true || !device.owner || object(device.owner).email !== email) {
+    if (device.serial !== serial || !ownedAndroid(device, email)) {
       throw new HttpError(403, 'Occupy a ready Android device using your own STF account first')
+    }
+    if (device.automationLeaseId) {
+      throw new HttpError(409, 'The device has an automation lease; occupy it manually in STF first')
     }
     return {email, device}
   }
 
-  #target(email: string, device: ObjectValue, address: unknown): Target {
+  #deviceRoute(device: ObjectValue) {
     const provider = object(device.provider)
     const name = field(provider, 'name')
     const route = this.#providers.get(name)
+    if (!route) {
+      throw new HttpError(403, 'The device provider is not configured for remote ADB')
+    }
+    const binding = [field(device, 'channel'), field(object(device.owner), 'group'), field(provider, 'channel')]
+    return {name, route, binding}
+  }
+
+  #target(email: string, device: ObjectValue, address: unknown): Target {
+    const {name, route, binding} = this.#deviceRoute(device)
     const port = routePort(address)
-    if (!route || !route.adbPorts.includes(port)) {
+    if (!route.adbPorts.includes(port)) {
       throw new HttpError(403, 'Remote ADB is outside the configured provider routes')
     }
-    const channel = field(device, 'channel')
-    const ownerGroup = field(object(device.owner), 'group')
-    const providerChannel = field(provider, 'channel')
     return {
       serial: field(device, 'serial'), email, provider: name, host: route.host, port
-    , binding: JSON.stringify([channel, ownerGroup, providerChannel, address])
+    , binding: JSON.stringify([...binding, address])
     }
+  }
+
+  async list(token: string, signal?: AbortSignal): Promise<AdbDevice[]> {
+    const email = await this.#email(token, signal)
+    const fields = ['serial', 'marketName', 'name', 'model', 'platform', 'present', 'status', 'ready', 'owner',
+      'provider', 'channel', 'automationLeaseId', 'remoteConnect', 'remoteConnectUrl']
+    const {devices} = await this.#request(token, `/api/v1/user/devices?fields=${fields.join(',')}`, 'GET', signal)
+    if (!Array.isArray(devices)) {
+      throw new HttpError(502, 'STF returned an invalid device list')
+    }
+    const available: AdbDevice[] = []
+    for (const row of devices) {
+      try {
+        const device = object(row)
+        const serial = field(device, 'serial')
+        if (!validSerial(serial) || !ownedAndroid(device, email) || device.automationLeaseId) continue
+        const {route} = this.#deviceRoute(device)
+        if (device.remoteConnect === true && !route.adbPorts.includes(routePort(device.remoteConnectUrl))) continue
+        const name = [device.marketName, device.name, device.model]
+          .filter((value): value is string => typeof value === 'string')
+          .map(value => value.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim().slice(0, 256))
+          .find(Boolean) ?? serial
+        available.push({serial, name})
+      }
+      catch (error) {
+        if (!(error instanceof HttpError)) throw error
+      }
+    }
+    return available
   }
 
   async open(token: string, serial: string, signal?: AbortSignal): Promise<Target> {
     const initial = await this.#owned(token, serial, signal)
-    // Reject unknown providers before asking STF to start anything.
-    if (!this.#providers.has(field(object(initial.device.provider), 'name'))) {
-      throw new HttpError(403, 'The device provider is not configured for remote ADB')
-    }
+    // Reject incomplete or unknown routes before asking STF to start anything.
+    this.#deviceRoute(initial.device)
     const response = await this.#request(token,
       `/api/v1/user/devices/${encodeURIComponent(serial)}/remoteConnect`, 'POST', signal)
     const target = this.#target(initial.email, initial.device, response.remoteConnectUrl)

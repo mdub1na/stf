@@ -4,16 +4,12 @@ on:
   pull_request:
     paths:
       - tools/adb-tunnel/**
-      - bin/stf
-      - lib/cli/utils/**
       - .github/workflows/adb-tunnel-prototype.yml
       - .nvmrc
   push:
     branches: [develop]
     paths:
       - tools/adb-tunnel/**
-      - bin/stf
-      - lib/cli/utils/**
       - .github/workflows/adb-tunnel-prototype.yml
       - .nvmrc
   workflow_dispatch:

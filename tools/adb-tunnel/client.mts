@@ -9,7 +9,7 @@ import {join} from 'node:path'
 import {promisify} from 'node:util'
 import WebSocket from 'ws'
 import {originUrl} from './types.mts'
-import type {GatewaySession} from './types.mts'
+import type {AdbDevice, GatewaySession} from './types.mts'
 
 const execFileAsync = promisify(execFile)
 const maxBufferedBytes = 1024 * 1024
@@ -83,7 +83,7 @@ async function readToken(options: ConnectTunnelOptions): Promise<string> {
 
 function requestJson(
   url: URL,
-  method: 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'DELETE',
   token: string,
   body: unknown,
   ca: Buffer | undefined,
@@ -105,7 +105,9 @@ function requestJson(
     }, response => {
       if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
         response.resume()
-        reject(new Error(`STF gateway rejected ${method} (HTTP ${response.statusCode ?? 0})`))
+        const detail = response.statusCode === 401 && method !== 'DELETE' ?
+          '. Check your STF access token' : ''
+        reject(new Error(`STF gateway rejected ${method} (HTTP ${response.statusCode ?? 0})${detail}`))
         return
       }
       let received = 0
@@ -140,6 +142,30 @@ function requestJson(
         'Cannot establish a verified connection to the STF gateway'))
     })
     request.end(payload)
+  })
+}
+
+export async function listAdbDevices(options: {
+  server: string
+  token: string
+  caFile?: string
+}): Promise<AdbDevice[]> {
+  const server = originUrl(options.server, 'STF server')
+  const ca = options.caFile ? await readFile(options.caFile) : undefined
+  const url = new URL('/adb-tunnel/v1/devices', server)
+  const response = await requestJson(url, 'GET', options.token, undefined, ca, 15000) as
+    {devices?: unknown} | null
+  if (!Array.isArray(response?.devices)) {
+    throw new Error('Invalid STF gateway device list')
+  }
+  return response.devices.map((device: {serial?: unknown, name?: unknown} | null) => {
+    const serial = device?.serial
+    const name = device?.name
+    if (typeof serial !== 'string' || !serial || serial.length > 256 || serial === '.' ||
+        serial === '..' || /[\s\p{Cc}\p{Cf}/\\?#]/u.test(serial) || typeof name !== 'string') {
+      throw new Error('Invalid STF gateway device list')
+    }
+    return {serial, name: name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim() || serial}
   })
 }
 

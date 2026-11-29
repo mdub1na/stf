@@ -189,8 +189,23 @@ export function createGateway(options: GatewayOptions) {
       validateOrigin(req)
       const url = new URL(req.url ?? '/', 'http://gateway.invalid')
       if (url.search) throw new HttpError(400, 'Query parameters are not accepted')
+      // The browser app reads this on the private listener. Ingress routes only the public prefix.
+      if (req.method === 'GET' && req.url === '/internal/v1/active') {
+        const devices = []
+        for (const {state, target} of sessions.values()) {
+          if (state === 'active') devices.push({serial: target.serial, ownerEmail: target.email})
+        }
+        respond(res, 200, {devices})
+        return
+      }
       if (req.method === 'GET' && url.pathname === '/healthz') {
         respond(res, 200, {status: 'ok'})
+        return
+      }
+      if (req.method === 'GET' && url.pathname === `${prefix}/v1/devices`) {
+        const token = bearer(req)
+        const devices = await authorize(signal => options.access.list(token, signal))
+        if (!res.destroyed) respond(res, 200, {devices})
         return
       }
       if (req.method === 'POST' && url.pathname === sessionsPath) {

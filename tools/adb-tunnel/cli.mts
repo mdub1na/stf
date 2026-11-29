@@ -1,103 +1,141 @@
 #!/usr/bin/env node
 import {readFile} from 'node:fs/promises'
 import {parseArgs} from 'node:util'
-import {connectTunnel} from './client.mts'
+import {auth, readLogin} from './auth.mts'
+import {connectTunnel, listAdbDevices} from './client.mts'
 
 const helpFlags = new Set(['--help', '-h'])
-const mainUsage = `Usage: stf utils <command>
+const mainUsage = `Usage: stc <command>
 
-Farm utilities:
-  stf utils adb connect SERIAL   Connect a reserved Android device to your local SDK adb.
+STF CLI commands:
+  auth                         Sign in to an STF farm and manage the saved login.
+  adb list                     List devices available to your STF account for ADB.
+  adb connect SERIAL           Connect a reserved Android device to your local SDK adb.
 
-Run stf utils adb connect --help for connection options.
-Run stf --version to show the installed utilities version.
+Run stc auth --help or stc adb --help for command options.
+Run stc --version to show the installed version.
 `
-const utilsUsage = `Usage: stf utils <command>
+const adbUsage = `Usage: stc adb <command>
 
 Commands:
-  adb     Android device connection utilities.
-
-Run stf utils adb --help for available ADB commands.
-`
-const adbUsage = `Usage: stf utils adb <command>
-
-Commands:
+  list             List your Android devices that are available for ADB.
   connect SERIAL   Connect a reserved device through a verified HTTPS/WebSocket tunnel.
 
-Run stf utils adb connect --help for connection options.
+Run stc adb list --help or stc adb connect --help for options.
+`
+const listUsage = `Usage: stc adb list [--ca-file CA.pem]
+
+Sign in first with stc auth login.
 `
 const connectUsage = `Usage:
-  stf utils adb connect SERIAL --server https://stf.finservice.tech \\
-    --token-file /private/stf-token --adb /SDK/platform-tools/adb [--local-port 0] [--ca-file CA.pem]
+  stc adb connect SERIAL [--adb /SDK/platform-tools/adb] [--local-port 0] [--ca-file CA.pem]
 
-The token file must have permissions 0600 on POSIX. STF_ACCESS_TOKEN may be used instead.
+Sign in first with stc auth login.
 Use the SDK adb executable selected in Android Studio. Keep this process open; Ctrl+C disconnects.
+
+For scripted connections, supply --server URL with --token-file FILE or STF_ACCESS_TOKEN.
+The token file must have permissions 0600 on POSIX.
 `
+
+interface CliDependencies {
+  readLogin: typeof readLogin
+  connectTunnel: typeof connectTunnel
+  listAdbDevices: typeof listAdbDevices
+  print: (message: string) => void
+}
+
+const cliDependencies: CliDependencies = {
+  readLogin, connectTunnel, listAdbDevices,
+  print: message => {
+    process.stdout.write(message)
+  }
+}
 
 async function version(): Promise<string> {
   const metadata = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
   if (typeof metadata.version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(metadata.version)) {
-    throw new Error('Cannot determine the installed STF utilities version')
+    throw new Error('Cannot determine the installed STF CLI version')
   }
   return metadata.version
 }
 
-export async function main(argv: string[]): Promise<void> {
+export async function main(argv: string[], dependencies = cliDependencies): Promise<void> {
+  const {print} = dependencies
   if (!argv.length || (argv.length === 1 && helpFlags.has(argv[0]!))) {
-    process.stdout.write(mainUsage)
+    print(mainUsage)
     return
   }
   if (argv.length === 1 && argv[0] === '--version') {
-    process.stdout.write(`${await version()}\n`)
+    print(`${await version()}\n`)
     return
   }
-  if (argv[0] !== 'utils') {
-    throw new Error('Unknown command. Run stf --help for usage.')
+  if (argv[0] === 'auth') {
+    await auth(argv.slice(1))
+    return
+  }
+  if (argv[0] !== 'adb') {
+    throw new Error('Unknown command. Run stc --help for usage.')
   }
   if (argv.length === 1 || (argv.length === 2 && helpFlags.has(argv[1]!))) {
-    process.stdout.write(utilsUsage)
+    print(adbUsage)
     return
   }
-  if (argv[1] !== 'adb') {
-    throw new Error('Unknown utilities command. Run stf utils --help for usage.')
-  }
-  if (argv.length === 2 || (argv.length === 3 && helpFlags.has(argv[2]!))) {
-    process.stdout.write(adbUsage)
-    return
-  }
-  if (argv[2] !== 'connect') {
-    throw new Error('Unknown ADB command. Run stf utils adb --help for usage.')
+  const command = argv[1]
+  if (command !== 'connect' && command !== 'list') {
+    throw new Error('Unknown ADB command. Run stc adb --help for usage.')
   }
   let args: ReturnType<typeof parseArgs>
   try {
     args = parseArgs({
-      args: argv.slice(3),
-      allowPositionals: true,
+      args: argv.slice(2),
+      allowPositionals: command === 'connect',
       strict: true,
       options: {
-        server: {type: 'string'},
-        'token-file': {type: 'string'},
-        adb: {type: 'string'},
-        'local-port': {type: 'string'},
+        ...(command === 'connect' ? {
+          server: {type: 'string'},
+          'token-file': {type: 'string'},
+          adb: {type: 'string'},
+          'local-port': {type: 'string'}
+        } : {}),
         'ca-file': {type: 'string'},
         help: {type: 'boolean', short: 'h'}
       }
     })
   }
   catch {
-    throw new Error('Invalid arguments. Run stf utils adb connect --help; access tokens belong in a file.')
+    throw new Error(`Invalid arguments. Run stc adb ${command} --help for usage.`)
   }
   if (args.values.help) {
-    process.stdout.write(connectUsage)
+    print(command === 'list' ? listUsage : connectUsage)
     return
   }
-  if (args.positionals.length !== 1 || !args.values.server) {
-    throw new Error('Provide SERIAL and --server. Run stf utils adb connect --help for usage.')
+  const caFile = args.values['ca-file'] as string | undefined
+  const ca = caFile ? {caFile} : {}
+  if (command === 'list') {
+    const {server, token} = await dependencies.readLogin()
+    const devices = await dependencies.listAdbDevices({server, token, ...ca})
+    if (!devices.length) {
+      print('No devices are available for ADB. Reserve a supported Android device in STF.\n')
+      return
+    }
+    print(`SERIAL\tDEVICE\n${devices.map(device => `${device.serial}\t${device.name}`).join('\n')}\n`)
+    return
+  }
+  if (args.positionals.length !== 1) {
+    throw new Error('Provide SERIAL. Run stc adb connect --help for usage.')
+  }
+  const server = args.values.server as string | undefined
+  const tokenFile = args.values['token-file'] as string | undefined
+  if (server === '' || tokenFile === '' || (tokenFile && !server)) {
+    throw new Error('Provide an explicit --server when using --token-file.')
   }
   const rawPort = args.values['local-port'] as string | undefined
-  if (rawPort !== undefined && !/^\d{1,5}$/.test(rawPort)) {
+  if (rawPort !== undefined && (!/^\d{1,5}$/.test(rawPort) || Number(rawPort) > 65535)) {
     throw new Error('--local-port must be an integer between 0 and 65535')
   }
+  const credentials = server ? {server, ...(tokenFile ? {tokenFile} : {})} :
+    await dependencies.readLogin().then(({server, token}) => ({server, token}))
+  const adb = args.values.adb as string | undefined
   const abort = new AbortController()
   let interrupted = false
   const stop = () => {
@@ -107,16 +145,15 @@ export async function main(argv: string[]): Promise<void> {
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
   try {
-    const tunnel = await connectTunnel({
+    const tunnel = await dependencies.connectTunnel({
       serial: args.positionals[0]!,
-      server: args.values.server as string,
-      ...(args.values['token-file'] ? {tokenFile: args.values['token-file'] as string} : {}),
-      ...(args.values.adb ? {adb: args.values.adb as string} : {}),
-      ...(args.values['ca-file'] ? {caFile: args.values['ca-file'] as string} : {}),
+      ...credentials,
+      ...(adb ? {adb} : {}),
+      ...ca,
       localPort: rawPort === undefined ? 0 : Number(rawPort),
       signal: abort.signal
     })
-    process.stdout.write(`Connected ${tunnel.serial} as ${tunnel.endpoint}. Ctrl+C disconnects.\n`)
+    print(`Connected ${tunnel.serial} as ${tunnel.endpoint}. Ctrl+C disconnects.\n`)
     await tunnel.closed
   }
   catch (error) {
@@ -137,8 +174,7 @@ export function reportError(error: unknown): void {
 
 if (import.meta.main) {
   const argv = process.argv.slice(2)
-  // The standalone and installed entry points use the public `stf utils` namespace.
-  // Keep the direct module form available for local prototype verification scripts.
-  const command = argv[0] === 'connect' ? ['utils', 'adb', ...argv] : argv
+  // Preserve the direct module form used by local tunnel verification scripts.
+  const command = argv[0] === 'connect' ? ['adb', ...argv] : argv
   main(command).catch(reportError)
 }

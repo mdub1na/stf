@@ -1,16 +1,19 @@
 {
-  "name": "@finservice/stf-utils",
+  "name": "@finservice/stc",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "STF farm utilities with a secure remote ADB client",
+  "description": "STF CLI with token sign-in and remote ADB",
   "license": "Apache-2.0",
   "bin": {
-    "stf": "stf.mts"
+    "stc": "stc.mts"
   },
   "files": [
-    "stf.mts",
+    "stc.mts",
     "cli.mts",
+    "auth.mts",
+    "keychain.mts",
+    "token-input.mts",
     "client.mts",
     "types.mts",
     "README.md",
@@ -20,7 +23,7 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "connect": "node stf.mts utils adb connect",
+    "connect": "node stc.mts adb connect",
     "gateway": "node server.mts",
     "test": "node --test test/*.test.mts"
   },

@@ -1,16 +1,15 @@
-# STF utilities releases and Homebrew
+# STF CLI releases and Homebrew
 
-The client is the private package `@finservice/stf-utils`; its executable is
-`stf`, with the command `stf utils adb connect`. Releases use their own
-`stf-utils-vMAJOR.MINOR.PATCH` tags, independent of the farm server's releases.
-Nothing in this change creates a tap, tag, GitHub Release, or npm publication.
+The private package `@finservice/stc` provides the `stc` command. The `stc auth`
+commands use macOS Keychain. Releases use `stc-vMAJOR.MINOR.PATCH` tags,
+independent of the farm server's releases.
 
 ## Build the distributable
 
 From the repository root:
 
 ```sh
-node tools/adb-tunnel/packaging/build-release.mts --out /tmp/stf-utils-release
+node tools/adb-tunnel/packaging/build-release.mts --out /tmp/stc-release
 ```
 
 The builder copies an explicit client-only source list into a temporary directory,
@@ -22,9 +21,9 @@ MIT license. No npm download or lifecycle script runs during Homebrew installati
 
 For package version `0.1.0`, the output is:
 
-- `stf-utils-0.1.0.tar.gz`: portable client plus `node_modules/ws`.
-- `stf-utils-0.1.0.tar.gz.sha256`: checksum of those actual archive bytes.
-- `stf-utils-0.1.0.manifest.json`: package/dependency versions and per-file hashes.
+- `stc-0.1.0.tar.gz`: portable client plus `node_modules/ws`.
+- `stc-0.1.0.tar.gz.sha256`: checksum of those actual archive bytes.
+- `stc-0.1.0.manifest.json`: package/dependency versions and per-file hashes.
 
 Output files are created exclusively; an existing release is never silently
 overwritten. Use a fresh output directory when rebuilding. `--offline` uses a
@@ -44,8 +43,8 @@ For a local, unpublished artifact:
 
 ```sh
 node tools/adb-tunnel/packaging/generate-formula.mts \
-  --artifact /tmp/stf-utils-release/stf-utils-0.1.0.tar.gz \
-  --out /tmp/stf-utils-tap/Formula/stf-utils.rb
+  --artifact /tmp/stc-release/stc-0.1.0.tar.gz \
+  --out /tmp/stc-tap/Formula/stc.rb
 ```
 
 The default URL is the exact local `file://` archive. The generator verifies its
@@ -75,19 +74,20 @@ local application dependencies and an installed functional test. See the officia
 node --test tools/adb-tunnel/packaging/test/*.test.mts
 
 node tools/adb-tunnel/packaging/stage-release.mts \
-  --artifact /tmp/stf-utils-release/stf-utils-0.1.0.tar.gz \
-  --prefix /tmp/stf-utils-installed
-/tmp/stf-utils-installed/bin/stf --version
-/tmp/stf-utils-installed/bin/stf utils adb connect --help
+  --artifact /tmp/stc-release/stc-0.1.0.tar.gz \
+  --prefix /tmp/stc-installed
+/tmp/stc-installed/bin/stc --version
+/tmp/stc-installed/bin/stc auth login --help
+/tmp/stc-installed/bin/stc adb list --help
+/tmp/stc-installed/bin/stc adb connect --help
 ```
 
 The prefix must not exist. The staging helper verifies all archive entries and
 file hashes and refuses links, traversal and replacement of an existing prefix.
-Use `--node /path/to/node` to smoke a particular supported runtime. This exercises
-the installed client and bundled dependency outside the checkout; it is not a
-claim that Homebrew's installer has run. Tests also validate Ruby formula syntax.
-No phone, local ADB server, credentials or registry network access is used by the
-smoke tests after the npm dependency cache has been populated.
+Use `--node /path/to/node` to check a particular supported runtime. The tests
+validate Ruby formula syntax and run the staged client outside the checkout.
+Once the npm cache is populated, the tests run without a phone, ADB server,
+Keychain credentials or registry access.
 
 The release workflow also runs on relevant pull requests. A disposable `macos-15`
 runner creates a fresh local tap with the downloaded archive's `file://` URL,
@@ -98,22 +98,17 @@ developer's machine is changed by our tests. Publication waits for this job.
 
 For a real local-tap trial, make the generated directory a Git
 repository and choose a local tap identity. Then `brew tap USER/REPO /absolute/path/to/tap`,
-`brew install --build-from-source USER/REPO/stf-utils` and
-`brew test USER/REPO/stf-utils` exercise Homebrew itself. These commands change the
+`brew install --build-from-source USER/REPO/stc` and
+`brew test USER/REPO/stc` exercise Homebrew itself. These commands change the
 user's Homebrew installation and can install Node; they are deliberately not run
 by the staging helper. Clean up only the trial formula/tap you created.
 
-The formula supplies `stf`, which may already be the farm server's executable.
-Homebrew's ordinary linking refuses a conflicting file. Never add
-`brew link --overwrite` or `link_overwrite` to bypass that protection. Preserve
-the existing server command and use the formula's full executable path
-`$(brew --prefix USER/REPO/stf-utils)/bin/stf`, or deliberately arrange aliases/PATH.
-There is no automatic replacement of an existing `stf`.
+The formula installs `stc` alongside the farm server's `stf` command.
 
 ## Publish only after explicit release selection
 
-`.github/workflows/stf-utils-release.yml` runs on an explicitly pushed
-`stf-utils-v*` tag, or can prepare artifacts for an existing tag through
+`.github/workflows/stc-release.yml` runs on an explicitly pushed
+`stc-v*` tag, or can prepare artifacts for an existing tag through
 `workflow_dispatch` with `publish=false`. It verifies the tag format and exact
 client package version. It never creates or pushes tags.
 
@@ -124,7 +119,7 @@ explicit version-tag push can run the workflow contained in that tagged commit;
 the tag must include these files. No default-branch setting is changed here.
 
 Publication runs only for that explicit tag event or a manual `publish=true` run,
-and uses the `stf-utils-release` environment. Configure its required reviewers and
+and uses the `stc-release` environment. Configure its required reviewers and
 tag restrictions before enabling publication; GitHub does not add approval rules
 automatically. Review the prepared artifact and formula before approving.
 The publish job uses `gh release create --verify-tag` and refuses to overwrite an
@@ -132,8 +127,8 @@ existing release. It does not publish to npm, create a tap repository, or update
 the independent farm server's release.
 
 A dedicated approved Homebrew tap and uploaded immutable release asset are still
-required before giving developers a public `brew install OWNER/TAP/stf-utils`
-command. Copy the generated `Formula/stf-utils.rb` into that tap only after its
+required before giving developers a public `brew install OWNER/TAP/stc`
+command. Copy the generated `Formula/stc.rb` into that tap only after its
 HTTPS download checksum matches the prepared artifact. Homebrew's
 [tap guide](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap) describes that
 separate repository structure.

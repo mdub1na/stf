@@ -50,6 +50,10 @@ async function fixture(t: TestContext, overrides: Partial<Parameters<typeof crea
   let valid = true
   let checks = 0
   const access: Access = {
+    async list(token) {
+      if (token !== 'stf-user-token') throw new HttpError(401, 'Invalid STF token')
+      return [{serial: target.serial, name: 'Test phone'}]
+    },
     async open(token, serial) {
       if (token !== 'stf-user-token') throw new HttpError(401, 'Invalid STF token')
       if (serial !== target.serial) throw new HttpError(403, 'Device is not owned by you')
@@ -78,6 +82,12 @@ async function fixture(t: TestContext, overrides: Partial<Parameters<typeof crea
     get received() { return Buffer.concat(received) },
     disconnectTarget() { for (const socket of targetSockets) socket.destroy() },
     revoke() { valid = false },
+    async active() {
+      const response = await fetch(`${base}/internal/v1/active`)
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('cache-control'), 'no-store')
+      return await response.json()
+    },
     async request(body: unknown = {serial: target.serial}, token = 'stf-user-token', headers: Record<string, string> = {}) {
       return fetch(`${base}/adb-tunnel/v1/sessions`, {
         method: 'POST', headers: {'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers},
@@ -106,15 +116,32 @@ async function fixture(t: TestContext, overrides: Partial<Parameters<typeof crea
   }
 }
 
+test('lists ADB devices for a STF bearer token without opening a tunnel', async t => {
+  const f = await fixture(t)
+  const route = `${f.base}/adb-tunnel/v1/devices`
+  assert.equal((await fetch(route)).status, 401)
+  assert.equal((await fetch(route, {headers: {Authorization: 'Bearer token'}})).status, 401)
+  const headers = {Authorization: 'Bearer stf-user-token'}
+  assert.equal((await fetch(route, {headers: {...headers, Origin: 'https://foreign.example'}})).status, 403)
+  const response = await fetch(route, {headers})
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await response.json(), {devices: [{serial: f.target.serial, name: 'Test phone'}]})
+  assert.equal(f.connections, 0)
+})
+
 test('native HTTP/WS flow forwards binary ADB through the server-resolved target', async t => {
   const f = await fixture(t)
   const health = await fetch(`${f.base}/healthz`)
   assert.equal(health.status, 200)
+  assert.equal((await fetch(`${f.base}/adb-tunnel/v1/active`)).status, 404)
   const session = await f.issue()
+  assert.deepEqual(await f.active(), {devices: []})
   assert.notEqual(session.ticket, session.controlToken)
   assert.ok(!session.websocketUrl.includes(session.ticket))
   assert.ok(!session.websocketUrl.includes('stf-user-token'))
   const ws = await f.connect(session)
+  assert.deepEqual(await f.active(), {devices: [{serial: f.target.serial, ownerEmail: f.target.email}]})
   const payload = adbPacket('CNXN', 'host::\0', 0x01000001, 1024 * 1024)
   const message = once(ws, 'message')
   ws.send(payload)
@@ -125,6 +152,7 @@ test('native HTTP/WS flow forwards binary ADB through the server-resolved target
   const closed = once(ws, 'close')
   assert.equal((await f.remove(session)).status, 200)
   await closed
+  assert.deepEqual(await f.active(), {devices: []})
 })
 
 test('requires STF authorization and rejects foreign browser origins', async t => {
@@ -187,6 +215,7 @@ test('revokes an active stream when the STF lease or token becomes invalid', asy
   f.revoke()
   await closed
   assert.ok(f.checks >= 2)
+  assert.deepEqual(await f.active(), {devices: []})
   await assert.rejects(f.connect(session), /401/)
 })
 

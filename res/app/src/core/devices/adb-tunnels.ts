@@ -1,9 +1,20 @@
 import {useEffect, useState} from 'react'
 import {appState} from '../app-state'
+import {currentUser} from '../user'
+import type {Device} from './types'
 
 const empty: ReadonlySet<string> = new Set()
 const pollInterval = 2000
 const requestTimeout = 3000
+
+export function isAdbTunnelVisible(device: Device, active: boolean): boolean {
+  return Boolean(active && device.present && device.status === 3 && device.ready && device.owner)
+}
+
+export function canStopAdbTunnel(device: Device, active: boolean): boolean {
+  return currentUser.privilege === 'admin' && isAdbTunnelVisible(device, active) &&
+    !device.automationLeaseId
+}
 
 async function loadActiveSerials(signal: AbortSignal): Promise<ReadonlySet<string>> {
   const response = await fetch('/app/api/v1/adb-tunnel/active', {

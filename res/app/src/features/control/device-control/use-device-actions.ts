@@ -1,9 +1,10 @@
 import {useEffect, useLayoutEffect, useRef, useState} from 'react'
 import {useNavigate} from 'react-router'
 import type {Control} from '@/core/control'
+import {canStopAdbTunnel, useActiveAdbTunnels} from '@/core/devices/adb-tunnels'
 import {useUserDevices} from '@/core/devices/store'
 import type {Device} from '@/core/devices/types'
-import {kickDevice} from '@/core/group'
+import {kickDevice, releaseDevice} from '@/core/group'
 import {translate} from '@/core/i18n'
 import {useStandalone} from '@/ui/modes'
 import {notifyFailure} from '@/ui/notify'
@@ -25,6 +26,7 @@ export function useDeviceActions(device: Device, control: Control) {
   const navigate = useNavigate()
   const standalone = useStandalone()
   const {devices: groupDevices} = useUserDevices()
+  const activeAdbSerials = useActiveAdbTunnels()
   const deviceRef = useRef(device)
   const [currentRotation, setCurrentRotation] = useState<Orientation>('portrait')
   const rotation = rotationOf(device)
@@ -63,7 +65,9 @@ export function useDeviceActions(device: Device, control: Control) {
   }
 
   function kick(target: Device) {
-    kickDevice(target).catch((error) => {
+    const release = canStopAdbTunnel(target, activeAdbSerials.has(target.serial)) ?
+      releaseDevice(target) : kickDevice(target)
+    release.catch((error) => {
       notifyFailure(error, translate('Stop Using'))
     })
   }
@@ -73,7 +77,8 @@ export function useDeviceActions(device: Device, control: Control) {
   }
 
   function stopUsing(target: Device) {
-    if (control.readOnly && target.serial === device.serial) {
+    if (control.readOnly && target.serial === device.serial &&
+        !canStopAdbTunnel(target, activeAdbSerials.has(target.serial))) {
       return
     }
     if (target.serial !== device.serial) {
@@ -95,6 +100,7 @@ export function useDeviceActions(device: Device, control: Control) {
 
   return {
     groupDevices
+    , activeAdbSerials
     , rotation
     , currentRotation
     , rotateBy: (delta: number) => rotateBy(control, deviceRef.current, delta, standalone)

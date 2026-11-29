@@ -243,12 +243,15 @@ const definitions: Record<string, DeviceColumn> = {
     , defaultOrder: 'asc'
     , compare: (a, b) => (stateOrder[a.state] ?? 100) - (stateOrder[b.state] ?? 100)
     , filter: (device, term) => device.state === term.query
-    , render: (device, context) => (
-      <Group gap={6} wrap='nowrap'>
-        <StatusButton device={device} actions={context.actions} />
-        <AdbTunnelBadge device={device} active={context.activeAdbSerials.has(device.serial)} />
-      </Group>
-    )
+    , render: (device, context) => {
+      const adbActive = context.activeAdbSerials.has(device.serial)
+      return (
+        <Group gap={6} wrap='nowrap'>
+          <StatusButton device={device} actions={context.actions} adbActive={adbActive} />
+          <AdbTunnelBadge device={device} active={adbActive} />
+        </Group>
+      )
+    }
   }
   , group: textColumn(gettext('Group Name'), (device, language) => translated(language, device.group?.name))
   , groupSchedule: textColumn(gettext('Group Class'), (device, language) =>

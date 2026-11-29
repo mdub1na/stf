@@ -10,7 +10,7 @@ import {
   , IconX
 } from '@tabler/icons-react'
 import type {Device} from '@/core/devices/types'
-import {useActiveAdbTunnels} from '@/core/devices/adb-tunnels'
+import {canStopAdbTunnel} from '@/core/devices/adb-tunnels'
 import {isAutomated} from '@/core/devices/enhance'
 import {useTranslation} from '@/core/i18n'
 import type {DeviceActions} from './use-device-actions'
@@ -19,8 +19,7 @@ import {AdbTunnelBadge} from '@/ui/AdbTunnelBadge'
 import {DeviceImage} from '@/ui/DeviceImage'
 
 function DeviceNameMenu({device, actions}: {device: Device, actions: DeviceActions}) {
-  const activeAdbSerials = useActiveAdbTunnels()
-  const {groupDevices} = actions
+  const {activeAdbSerials, groupDevices} = actions
   const hasGroup = groupDevices.length > 0
 
   return (
@@ -82,6 +81,7 @@ export function DeviceToolbar({device, actions, showScreen, onToggleScreen, read
 }) {
   const {t} = useTranslation()
   const rotationSuffix = `(${t('Current rotation:')} ${actions.rotation}°)`
+  const stopAdb = canStopAdbTunnel(device, actions.activeAdbSerials.has(device.serial))
 
   return (
     <div className={`${classes.toolbar} stf-vnc-navbar`}>
@@ -158,7 +158,7 @@ export function DeviceToolbar({device, actions, showScreen, onToggleScreen, read
             variant='light'
             color='red'
             className='stop-using btn-danger-outline'
-            disabled={readOnly}
+            disabled={readOnly && !stopAdb}
             aria-label={t('Stop Using')}
             onClick={(event) => {
               event.stopPropagation()

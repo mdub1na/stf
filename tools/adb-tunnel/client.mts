@@ -1,4 +1,5 @@
 import {execFile} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {constants} from 'node:fs'
 import {access, open, readFile} from 'node:fs/promises'
 import http from 'node:http'
@@ -14,6 +15,20 @@ import type {AdbDevice, GatewaySession} from './types.mts'
 const execFileAsync = promisify(execFile)
 const maxBufferedBytes = 1024 * 1024
 const localAdbArgs = ['-H', '127.0.0.1', '-P', '5037']
+const registerAdbKey = 'Add the public key (usually ~/.android/adbkey.pub) in STF Settings > Keys > ADB Keys.'
+const gatewayErrors = new Map([
+  ['adb_key_missing', `This STF account has no registered ADB key. ${registerAdbKey}`],
+  ['adb_key_unregistered', `STF did not recognize this workstation's ADB public key. ${registerAdbKey}`],
+  ['device_busy', 'That Android device is busy. Run stc adb list and choose another device.'],
+  ['device_unavailable', 'That Android device is unavailable for ADB. Run stc adb list to refresh the list.'],
+  ['adb_reservation_unsupported', 'This STF version requires a device reservation in the web UI. Use a reserved Android device and retry.']
+])
+
+class AdbAuthenticationError extends Error {
+  constructor() {
+    super(`SDK adb could not authenticate to the device. ${registerAdbKey}`)
+  }
+}
 
 export interface ConnectTunnelOptions {
   server: string
@@ -103,20 +118,27 @@ function requestJson(
         ...(payload ? {'Content-Type': 'application/json'} : {})
       }
     }, response => {
-      if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
+      const status = response.statusCode ?? 0
+      const success = status >= 200 && status < 300
+      const rejected = () => {
+        const detail = status === 401 && method !== 'DELETE' ? '. Check your STF access token' : ''
+        return new Error(`STF gateway rejected ${method} (HTTP ${status})${detail}`)
+      }
+      const jsonError = !success && method !== 'DELETE' &&
+        response.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() === 'application/json'
+      if (!success && !jsonError) {
         response.resume()
-        const detail = response.statusCode === 401 && method !== 'DELETE' ?
-          '. Check your STF access token' : ''
-        reject(new Error(`STF gateway rejected ${method} (HTTP ${response.statusCode ?? 0})${detail}`))
+        reject(rejected())
         return
       }
+      const limit = success ? 65536 : 4096
       let received = 0
       const chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => {
         received += chunk.length
-        if (received > 65536) {
+        if (received > limit) {
           response.destroy()
-          reject(new Error('Invalid STF gateway response'))
+          reject(success ? new Error('Invalid STF gateway response') : rejected())
           return
         }
         chunks.push(chunk)
@@ -127,8 +149,21 @@ function requestJson(
           resolve(undefined)
           return
         }
+        const data = Buffer.concat(chunks).toString('utf8')
+        if (!success) {
+          let message: string | undefined
+          try {
+            const body = JSON.parse(data) as {code?: unknown} | null
+            if (typeof body?.code === 'string') message = gatewayErrors.get(body.code)
+          }
+          catch {
+            // An unrelated proxy error may not have a gateway error envelope.
+          }
+          reject(message ? new Error(message) : rejected())
+          return
+        }
         try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          resolve(JSON.parse(data))
         }
         catch {
           reject(new Error('Invalid STF gateway response'))
@@ -158,14 +193,17 @@ export async function listAdbDevices(options: {
   if (!Array.isArray(response?.devices)) {
     throw new Error('Invalid STF gateway device list')
   }
-  return response.devices.map((device: {serial?: unknown, name?: unknown} | null) => {
+  return response.devices.map((device: {serial?: unknown, name?: unknown, state?: unknown} | null) => {
     const serial = device?.serial
     const name = device?.name
+    const state = device?.state
     if (typeof serial !== 'string' || !serial || serial.length > 256 || serial === '.' ||
-        serial === '..' || /[\s\p{Cc}\p{Cf}/\\?#]/u.test(serial) || typeof name !== 'string') {
+        serial === '..' || /[\s\p{Cc}\p{Cf}/\\?#]/u.test(serial) || typeof name !== 'string' ||
+        (state !== undefined && state !== 'available' && state !== 'reserved')) {
       throw new Error('Invalid STF gateway device list')
     }
-    return {serial, name: name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim() || serial}
+    return {serial, name: name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim() || serial,
+      ...(state ? {state} : {})}
   })
 }
 
@@ -286,11 +324,40 @@ async function localServerVersion(): Promise<number | undefined> {
   })
 }
 
+async function adbKeyFingerprint(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  // A daemon can have a different key set when Android or vendor paths are customized.
+  if (env.ADB_VENDOR_KEYS || env.ANDROID_USER_HOME || env.ANDROID_PREFS_ROOT || env.ANDROID_SDK_HOME) return
+
+  let file
+  try {
+    file = await open(join(homedir(), '.android', 'adbkey.pub'),
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    const info = await file.stat()
+    if (!info.isFile() || !info.size || info.size > 4096) return
+    const size = info.size
+    const buffer = Buffer.alloc(size)
+    const {bytesRead} = await file.read(buffer, 0, size, 0)
+    const encoded = buffer.subarray(0, bytesRead).toString('utf8').trimStart().split(/\s/, 1)[0]!
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return
+    const key = Buffer.from(encoded, 'base64')
+    if (key.toString('base64') !== encoded || key.length < 20 ||
+        key.length !== 12 + key.readUInt32LE(0) * 8) return
+    // STF identifies ADB keys by MD5 of the decoded public-key struct, not the comment or text.
+    return createHash('md5').update(key).digest('hex').match(/../g)!.join(':')
+  }
+  catch {
+    // Continue with gateway and SDK diagnostics when the local public key cannot be read.
+  }
+  finally {
+    await file?.close().catch(() => {})
+  }
+}
+
 async function sdkRunner(
   adb: string,
   timeout: number,
   connectSignal: AbortSignal
-): Promise<(args: string[]) => Promise<void>> {
+) {
   const env = adbEnvironment()
   let versionText: string
   try {
@@ -309,7 +376,8 @@ async function sdkRunner(
   if (serverVersion !== undefined && serverVersion !== Number(version[1])) {
     throw new Error('ADB server version differs; use --adb from the Android Studio SDK')
   }
-  return async args => {
+  const fingerprint = serverVersion === undefined ? await adbKeyFingerprint(env) : undefined
+  const runAdb = async (args: string[]) => {
     const connecting = args[localAdbArgs.length] === 'connect'
     if (connecting) cancelled(connectSignal)
     const currentVersion = await localServerVersion()
@@ -320,23 +388,34 @@ async function sdkRunner(
     if (args[localAdbArgs.length] === 'disconnect' && currentVersion === undefined) {
       return
     }
+    const endpoint = args[localAdbArgs.length + 1]
+    let output: string
     try {
       const result = await execFileAsync(adb, args, {
         env, timeout: connecting ? timeout : Math.min(timeout, 3000),
         maxBuffer: 65536, windowsHide: true,
         ...(connecting ? {signal: connectSignal} : {})
       })
-      if (args[localAdbArgs.length] === 'connect' &&
-          !result.stdout.split(/\r?\n/).some(line =>
-            line === `connected to ${args[args.length - 1]}` ||
-            line === `already connected to ${args[args.length - 1]}`)) {
-        throw new Error('connect failed')
-      }
+      output = result.stdout + '\n' + result.stderr
     }
-    catch {
+    catch (error) {
+      if (connectSignal.aborted && connecting) cancelled(connectSignal)
+      const {stdout, stderr} = error as {stdout?: unknown, stderr?: unknown}
+      const lines = `${typeof stdout === 'string' ? stdout : ''}\n${typeof stderr === 'string' ? stderr : ''}`
+      if (connecting && lines.split(/\r?\n/).includes(`failed to authenticate to ${endpoint}`)) {
+        throw new AdbAuthenticationError()
+      }
       throw new Error('SDK adb could not complete the requested connection')
     }
+    if (connecting) {
+      const lines = output.split(/\r?\n/)
+      if (lines.includes(`failed to authenticate to ${endpoint}`)) throw new AdbAuthenticationError()
+      if (!lines.includes(`connected to ${endpoint}`) && !lines.includes(`already connected to ${endpoint}`)) {
+        throw new Error('SDK adb could not complete the requested connection')
+      }
+    }
   }
+  return {runAdb, adbKeyFingerprints: fingerprint ? [fingerprint] : []}
 }
 
 function withTimeout<T>(promise: Promise<T>, timeout: number): Promise<T> {
@@ -361,13 +440,14 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
   const connectAbort = new AbortController()
   const connectSignal = options.signal ? AbortSignal.any([options.signal, connectAbort.signal]) :
     connectAbort.signal
-  const runAdb = options.runAdb ?? await sdkRunner(
-    await resolveAdb(options.adb), timeout, connectSignal
-  )
+  const {runAdb, adbKeyFingerprints} = options.runAdb ? {runAdb: options.runAdb, adbKeyFingerprints: []} :
+    await sdkRunner(await resolveAdb(options.adb), timeout, connectSignal)
   cancelled(options.signal)
   const sessionsUrl = new URL('/adb-tunnel/v1/sessions', server)
   const response = await requestJson(
-    sessionsUrl, 'POST', token, {serial: options.serial}, ca, timeout, options.signal
+    sessionsUrl, 'POST', token,
+    {serial: options.serial, ...(adbKeyFingerprints.length ? {adbKeyFingerprints} : {})},
+    ca, timeout, options.signal
   )
   let session: GatewaySession
   try {
@@ -567,7 +647,8 @@ export async function connectTunnel(options: ConnectTunnelOptions): Promise<Tunn
       return runAdb([...localAdbArgs, 'connect', endpoint])
     })
     await withTimeout(Promise.race([
-      adbConnect.catch(() => {
+      adbConnect.catch(error => {
+        if (error instanceof AdbAuthenticationError) throw error
         throw new Error('SDK adb could not connect to the device')
       }).then(() => accepted),
       closed.then(() => { throw new Error('STF tunnel closed during connection') })

@@ -121,8 +121,11 @@ describe('STF CLI command namespace and standalone package', () => {
   it('lists devices using only the saved farm and token', async t => {
     const login = {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
     const readLogin = t.mock.fn(async () => login)
-    const listAdbDevices = t.mock.fn<typeof listDevices>(async () =>
-      [{serial: 'ANDROID-1', name: 'Galaxy Fold'}])
+    const listAdbDevices = t.mock.fn<typeof listDevices>(async () => [
+      {serial: 'ANDROID-1', name: 'Galaxy Fold', state: 'available'},
+      {serial: 'ANDROID-2', name: 'Pixel', state: 'reserved'},
+      {serial: 'ANDROID-3', name: 'Legacy result'}
+    ])
     const print = t.mock.fn<(message: string) => void>()
     await main(['adb', 'list', '--ca-file', 'fixture.pem'], {
       readLogin, listAdbDevices, print,
@@ -134,7 +137,10 @@ describe('STF CLI command namespace and standalone package', () => {
     assert.deepEqual(listAdbDevices.mock.calls[0]?.arguments, [
       {server: login.server, token: secret, caFile: 'fixture.pem'}
     ])
-    assert.deepEqual(print.mock.calls[0]?.arguments, ['SERIAL\tDEVICE\nANDROID-1\tGalaxy Fold\n'])
+    assert.deepEqual(print.mock.calls[0]?.arguments, [
+      'SERIAL\tDEVICE\tSTATUS\nANDROID-1\tGalaxy Fold\tAvailable\n' +
+      'ANDROID-2\tPixel\tReserved by you\nANDROID-3\tLegacy result\tReserved by you\n'
+    ])
   })
 
   it('reports an empty list and tells a user without a profile to sign in', async () => {

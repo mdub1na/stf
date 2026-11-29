@@ -2,6 +2,11 @@ import type {RequestHandler} from 'express'
 import dbapi from '../../../db/api.js'
 import type {UserDocument} from '../../../types/stf.js'
 
+interface ActiveReservation {
+  ownerEmail: string
+  reservationId: string | undefined
+}
+
 export default function adbTunnelStatus(gatewayOrigin: string): RequestHandler {
   const origin = URL.parse(gatewayOrigin)
   if (!origin || !['http:', 'https:'].includes(origin.protocol) || origin.username ||
@@ -31,23 +36,26 @@ export default function adbTunnelStatus(gatewayOrigin: string): RequestHandler {
         res.sendStatus(502)
         return
       }
-      const active = new Map<string, Set<string>>()
+      const active = new Map<string, ActiveReservation[]>()
       for (const entry of snapshot.devices) {
-        if (typeof entry?.serial !== 'string' || typeof entry.ownerEmail !== 'string') {
+        if (typeof entry?.serial !== 'string' || typeof entry.ownerEmail !== 'string' ||
+            (typeof entry.reservationId !== 'undefined' &&
+              typeof entry.reservationId !== 'string')) {
           res.sendStatus(502)
           return
         }
-        const owners = active.get(entry.serial) ?? new Set<string>()
-        owners.add(entry.ownerEmail)
-        active.set(entry.serial, owners)
+        const reservations = active.get(entry.serial) ?? []
+        reservations.push({ownerEmail: entry.ownerEmail, reservationId: entry.reservationId})
+        active.set(entry.serial, reservations)
       }
 
       const devices = active.size ? await dbapi.loadDevices(user.groups.subscribed) : []
-      // Match the visibility of STF's own Remote Debug state.
       const serials = devices
         .filter(device => device.present && device.status === 3 && device.ready && device.owner &&
-          (device.owner.email === user.email || user.privilege === 'admin') &&
-          active.get(device.serial)?.has(device.owner.email))
+          active.get(device.serial)?.some(activeReservation =>
+            activeReservation.ownerEmail === device.owner?.email &&
+            (typeof activeReservation.reservationId === 'undefined' ||
+              activeReservation.reservationId === device.owner.reservationId)))
         .map(device => device.serial)
       res.json({serials})
     }

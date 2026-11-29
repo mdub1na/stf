@@ -10,7 +10,7 @@ const mainUsage = `Usage: stc <command>
 STF CLI commands:
   auth                         Sign in to an STF farm and manage the saved login.
   adb list                     List devices available to your STF account for ADB.
-  adb connect SERIAL           Connect a reserved Android device to your local SDK adb.
+  adb connect SERIAL           Reserve and connect an Android device to your local SDK adb.
 
 Run stc auth --help or stc adb --help for command options.
 Run stc --version to show the installed version.
@@ -18,8 +18,8 @@ Run stc --version to show the installed version.
 const adbUsage = `Usage: stc adb <command>
 
 Commands:
-  list             List your Android devices that are available for ADB.
-  connect SERIAL   Connect a reserved device through a verified HTTPS/WebSocket tunnel.
+  list             List free and already reserved Android devices available for ADB.
+  connect SERIAL   Reserve a device and connect through a verified HTTPS/WebSocket tunnel.
 
 Run stc adb list --help or stc adb connect --help for options.
 `
@@ -31,6 +31,7 @@ const connectUsage = `Usage:
   stc adb connect SERIAL [--adb /SDK/platform-tools/adb] [--local-port 0] [--ca-file CA.pem]
 
 Sign in first with stc auth login.
+Free Android devices are reserved for your account when you connect.
 Use the SDK adb executable selected in Android Studio. Keep this process open; Ctrl+C disconnects.
 
 For scripted connections, supply --server URL with --token-file FILE or STF_ACCESS_TOKEN.
@@ -115,10 +116,12 @@ export async function main(argv: string[], dependencies = cliDependencies): Prom
     const {server, token} = await dependencies.readLogin()
     const devices = await dependencies.listAdbDevices({server, token, ...ca})
     if (!devices.length) {
-      print('No devices are available for ADB. Reserve a supported Android device in STF.\n')
+      print('No devices are available for ADB. Check device availability in STF and try again.\n')
       return
     }
-    print(`SERIAL\tDEVICE\n${devices.map(device => `${device.serial}\t${device.name}`).join('\n')}\n`)
+    const rows = devices.map(({serial, name, state}) =>
+      `${serial}\t${name}\t${state === 'available' ? 'Available' : 'Reserved by you'}`)
+    print(`SERIAL\tDEVICE\tSTATUS\n${rows.join('\n')}\n`)
     return
   }
   if (args.positionals.length !== 1) {

@@ -17,10 +17,14 @@ const account = {
 }
 const other = {...account, email: 'other@example.com'}
 const admin = {...account, email: 'admin@example.com', privilege: 'admin'}
-const owner = {email: account.email}
+const unsubscribed = {...admin, email: 'unsubscribed@example.com', groups: {subscribed: ['hidden']}}
+const owner = {email: account.email, reservationId: 'current'}
 const visible = {serial: 'visible-device', present: true, status: 3, ready: true, owner}
 const offline = {...visible, serial: 'offline-device', status: 1}
 const previousOwner = {...visible, serial: 'reassigned-device', owner: {email: 'other@example.com'}}
+const rebooked = {
+  ...visible, serial: 'rebooked-device', owner: {...owner, reservationId: 'new-reservation'}
+}
 
 describe('STF browser ADB tunnel status', function() {
   let createApp: typeof App
@@ -34,11 +38,11 @@ describe('STF browser ADB tunnel status', function() {
     const restoreDb = mockModule(new URL('../../../lib/db/api.js', import.meta.url), {default: {
       async saveUserAfterLogin() {}
       , async loadUser(email: string) {
-        return [account, admin, other].find(user => user.email === email) ?? null
+        return [account, admin, other, unsubscribed].find(user => user.email === email) ?? null
       }
       , async loadDevices(groups: string[]) {
         lookups.push(groups)
-        return groups.includes('visible') ? [visible, previousOwner, offline] : []
+        return groups.includes('visible') ? [visible, previousOwner, rebooked, offline] : []
       }
     }})
     const authUrl = new URL('../../../lib/units/app/middleware/auth.js', import.meta.url)
@@ -94,8 +98,9 @@ describe('STF browser ADB tunnel status', function() {
     lookups = []
     gatewayRequests = []
     gatewayResponse = {devices: [
-      {serial: visible.serial, ownerEmail: owner.email}
+      {serial: visible.serial, ownerEmail: owner.email, reservationId: owner.reservationId}
       , {serial: previousOwner.serial, ownerEmail: owner.email}
+      , {serial: rebooked.serial, ownerEmail: owner.email, reservationId: 'expired-reservation'}
       , {serial: offline.serial, ownerEmail: owner.email}
       , {serial: 'hidden-event', ownerEmail: owner.email}
     ]}
@@ -149,14 +154,26 @@ describe('STF browser ADB tunnel status', function() {
     assert.equal(gatewayRequests.length, 0)
   })
 
-  it('restricts the flag to the owner and relevant administrators', async function() {
+  it('shows only serials for devices visible to other users and administrators', async function() {
     await startApp()
     const headers = {Cookie: await login(other)}
     const response = await fetch(origin(app) + endpoint, {headers})
-    assert.deepEqual(await response.json(), {serials: []})
+    assert.deepEqual(await response.json(), {serials: [visible.serial]})
 
     headers.Cookie = await login(admin)
     const asAdmin = await fetch(origin(app) + endpoint, {headers})
     assert.deepEqual(await asAdmin.json(), {serials: [visible.serial]})
+
+    headers.Cookie = await login(unsubscribed)
+    const withoutGroup = await fetch(origin(app) + endpoint, {headers})
+    assert.deepEqual(await withoutGroup.json(), {serials: []})
+  })
+
+  it('accepts the previous gateway format without reservation IDs', async function() {
+    await startApp()
+    gatewayResponse = {devices: [{serial: visible.serial, ownerEmail: owner.email}]}
+    const headers = {Cookie: await login(other)}
+    const response = await fetch(origin(app) + endpoint, {headers})
+    assert.deepEqual(await response.json(), {serials: [visible.serial]})
   })
 })

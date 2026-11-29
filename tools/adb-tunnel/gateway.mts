@@ -34,6 +34,7 @@ interface Session {
 }
 
 const ACCESS_TIMEOUT_MS = 5000
+const RESERVATION_TIMEOUT_MS = 12000
 const CONNECT_TIMEOUT_MS = 5000
 const MAX_BODY_BYTES = 8192
 const MAX_WS_PAYLOAD = 1024 * 1024
@@ -67,10 +68,12 @@ function bounded<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
   ]).finally(() => clearTimeout(timer))
 }
 
-async function authorize<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function authorize<T>(
+  operation: (signal: AbortSignal) => Promise<T>, timeout = ACCESS_TIMEOUT_MS
+): Promise<T> {
   const controller = new AbortController()
   try {
-    return await bounded(operation(controller.signal), ACCESS_TIMEOUT_MS)
+    return await bounded(operation(controller.signal), timeout)
   }
   finally {
     controller.abort()
@@ -89,7 +92,8 @@ function respond(res: ServerResponse, status: number, value: unknown) {
 function errorResponse(res: ServerResponse, error: unknown) {
   res.setHeader('Connection', 'close')
   respond(res, error instanceof HttpError ? error.status : 502, {
-    error: error instanceof HttpError ? error.message : 'STF authorization unavailable'
+    error: error instanceof HttpError ? error.message : 'STF authorization unavailable',
+    ...(error instanceof HttpError && error.code ? {code: error.code} : {})
   })
 }
 
@@ -126,20 +130,27 @@ async function readBody(req: IncomingMessage) {
     req.once('error', onError)
     req.once('aborted', onAbort)
   })
+  let details: Record<string, unknown>
   try {
     const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new Error('object required')
     }
-    const serial = (body as Record<string, unknown>).serial
-    if (typeof serial !== 'string' || serial.length === 0 || serial.length > 256 || /[\x00-\x1f]/.test(serial)) {
-      throw new Error('serial required')
-    }
-    return serial
+    details = body as Record<string, unknown>
   }
   catch {
     throw new HttpError(400, 'A device serial is required')
   }
+  const {serial, adbKeyFingerprints} = details
+  if (typeof serial !== 'string' || serial.length === 0 || serial.length > 256 || /[\x00-\x1f]/.test(serial)) {
+    throw new HttpError(400, 'A device serial is required')
+  }
+  if (adbKeyFingerprints !== undefined && (!Array.isArray(adbKeyFingerprints) ||
+      adbKeyFingerprints.length > 16 || !adbKeyFingerprints.every(value => typeof value === 'string' &&
+        /^(?:[a-f0-9]{2}:){15}[a-f0-9]{2}$/i.test(value)))) {
+    throw new HttpError(400, 'Invalid ADB key fingerprints')
+  }
+  return {serial, adbKeyFingerprints: adbKeyFingerprints as string[] | undefined}
 }
 
 export function createGateway(options: GatewayOptions) {
@@ -193,7 +204,10 @@ export function createGateway(options: GatewayOptions) {
       if (req.method === 'GET' && req.url === '/internal/v1/active') {
         const devices = []
         for (const {state, target} of sessions.values()) {
-          if (state === 'active') devices.push({serial: target.serial, ownerEmail: target.email})
+          if (state === 'active') {
+            const {serial, email, reservationId} = target
+            devices.push({serial, ownerEmail: email, ...(reservationId ? {reservationId} : {})})
+          }
         }
         respond(res, 200, {devices})
         return
@@ -213,8 +227,9 @@ export function createGateway(options: GatewayOptions) {
         if (sessions.size + opening >= maxSessions) throw new HttpError(503, 'Session limit reached')
         opening++
         try {
-          const serial = await readBody(req)
-          const target = await authorize(signal => options.access.open(token, serial, signal))
+          const {serial, adbKeyFingerprints} = await readBody(req)
+          const target = await authorize(signal => options.access.open(token, serial, signal, adbKeyFingerprints),
+            RESERVATION_TIMEOUT_MS)
           if (closing || req.aborted || res.destroyed) throw new HttpError(503, 'Request is no longer available')
           const now = Date.now()
           const session: Session = {

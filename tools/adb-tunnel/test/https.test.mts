@@ -31,7 +31,7 @@ async function listen(server: net.Server): Promise<number> {
   return (server.address() as net.AddressInfo).port
 }
 
-test('CLI lists and connects through verified HTTPS/WSS, then the STF API revokes access',
+test('CLI reserves a free Android over HTTPS/WSS and an STF release stops its stream',
   {timeout: 15000}, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'stf-adb-https-'))
     t.after(() => rm(directory, {recursive: true, force: true}))
@@ -40,7 +40,8 @@ test('CLI lists and connects through verified HTTPS/WSS, then the STF API revoke
       '-keyout', join(directory, 'key.pem'), '-out', join(directory, 'cert.pem')], {stdio: 'ignore'})
 
     const token = 'isolated-stf-user-credential'
-    const state = {owned: true, started: false, apiChecks: 0}
+    const state = {reserved: false, started: false, keyRegistered: false, apiChecks: 0}
+    const owner = {email: 'developer@example.test', group: 'user-group', reservationId: 'adb-reservation'}
     const backendPackets: string[] = []
     const peers = new Set<net.Socket>()
     const backend = net.createServer(socket => {
@@ -78,26 +79,33 @@ test('CLI lists and connects through verified HTTPS/WSS, then the STF API revoke
       assert.equal(request.headers.authorization, `Bearer ${token}`)
       state.apiChecks++
       response.setHeader('Content-Type', 'application/json')
-      if (!state.owned) {
-        response.writeHead(403).end(JSON.stringify({success: false}))
-        return
-      }
       const device = {
         serial: 'ANDROID-FIXTURE', marketName: 'Fixture phone', platform: 'Android', present: true, status: 3, ready: true
-      , owner: {email: 'developer@example.test', group: 'user-group'}
+      , owner: state.reserved ? owner : null
       , channel: 'device-worker', provider: {name: 'fixture-provider', channel: 'provider-worker'}
       , remoteConnect: state.started, remoteConnectUrl: `stf.example.test:${backendPort}`
       }
       let data: object
       if (request.url === '/api/v1/user') {
-        data = {user: {email: device.owner.email}}
+        data = {user: {email: owner.email,
+          adbKeys: state.keyRegistered ? [{fingerprint: Array(16).fill('01').join(':')}] : []}}
       }
-      else if (request.url?.startsWith('/api/v1/user/devices?fields=')) {
+      else if (request.url?.startsWith('/api/v1/devices?fields=')) {
         data = {devices: [device]}
       }
-      else if (request.method === 'POST') {
+      else if (request.method === 'POST' && request.url?.endsWith('/adbReservation')) {
+        assert.equal(state.reserved, false)
+        state.reserved = true
+        data = {owner, deviceChannel: device.channel}
+      }
+      else if (request.method === 'POST' && request.url?.endsWith('/remoteConnect')) {
+        assert.equal(state.reserved, true)
         state.started = true
         data = {remoteConnectUrl: device.remoteConnectUrl}
+      }
+      else if (request.url === `/api/v1/user/devices/${device.serial}` && !state.reserved) {
+        response.writeHead(403).end(JSON.stringify({success: false}))
+        return
       }
       else {
         data = {device}
@@ -134,9 +142,16 @@ test('CLI lists and connects through verified HTTPS/WSS, then the STF API revoke
 
     const caFile = join(directory, 'cert.pem')
     assert.deepEqual(await listAdbDevices({server, token, caFile}), [
-      {serial: 'ANDROID-FIXTURE', name: 'Fixture phone'}
+      {serial: 'ANDROID-FIXTURE', name: 'Fixture phone', state: 'available'}
     ])
+    assert.equal(state.reserved, false)
     assert.equal(state.started, false)
+    await assert.rejects(connectTunnel({server, serial: 'ANDROID-FIXTURE', token, caFile,
+      async runAdb() { assert.fail('ADB ran before the caller registered a key') }
+    }), /no registered ADB key.*Settings > Keys > ADB Keys/)
+    assert.equal(state.reserved, false)
+    assert.equal(state.started, false)
+    state.keyRegistered = true
 
     let local: net.Socket | undefined
     const received: Buffer[] = []
@@ -170,7 +185,10 @@ test('CLI lists and connects through verified HTTPS/WSS, then the STF API revoke
     assert.deepEqual(backendPackets, ['CNXN', 'OPEN'])
     assert.equal(state.started, true)
     assert.ok(state.apiChecks >= 9)
-    state.owned = false
+    assert.deepEqual(await listAdbDevices({server, token, caFile}), [
+      {serial: 'ANDROID-FIXTURE', name: 'Fixture phone', state: 'reserved'}
+    ])
+    state.reserved = false
     await lost
     assert.ok(calls.some(args => args[4] === 'disconnect' && args[5] === tunnel.endpoint))
   })

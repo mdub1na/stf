@@ -42,11 +42,43 @@ function validSerial(value: string): boolean {
     !/[\p{Cc}\p{Cf}\s/\\?#]/u.test(value)
 }
 
-function ownedAndroid(device: ObjectValue, email: string): boolean {
-  // The STF API also permits administrators; a tunnel never inherits that ownership bypass.
+function deviceState(device: ObjectValue, email: string): NonNullable<AdbDevice['state']> {
   // A worker can still be marked ready when ADB has already gone offline (status 3 is online).
-  return device.platform === 'Android' && device.present === true && device.status === 3 &&
-    device.ready === true && !!device.owner && object(device.owner).email === email
+  if (device.platform !== 'Android' || device.present !== true || device.status !== 3 || device.ready !== true) {
+    throw new HttpError(403, 'Select a ready Android device in STF', 'device_unavailable')
+  }
+  if (device.automationLeaseId) {
+    throw new HttpError(409, 'The device has an automation lease', 'device_busy')
+  }
+  if (device.claimed === true) {
+    throw new HttpError(409, 'STF is holding this device while it reconnects', 'device_busy')
+  }
+  if (device.owner === null) return 'available'
+  // Device access must come from the actual owner, including when a token belongs to an admin.
+  if (object(device.owner).email !== email) {
+    throw new HttpError(409, 'Use a device held by your own STF account or an available device', 'device_busy')
+  }
+  return 'reserved'
+}
+
+function checkAdbKeys(user: ObjectValue, localKeys: string[]) {
+  const registered = new Set<string>()
+  if (Array.isArray(user.adbKeys)) {
+    for (const entry of user.adbKeys) {
+      const key = entry?.fingerprint
+      if (typeof key === 'string' && /^(?:[a-f0-9]{2}:){15}[a-f0-9]{2}$/i.test(key)) {
+        registered.add(key.toLowerCase())
+      }
+    }
+  }
+  if (registered.size === 0) {
+    throw new HttpError(403, 'Your STF account has no ADB keys. Add your public key in Settings → Keys → ADB Keys.',
+      'adb_key_missing')
+  }
+  if (localKeys.length > 0 && !localKeys.some(key => registered.has(key.toLowerCase()))) {
+    throw new HttpError(403, 'The local ADB key is not registered in STF. Add it in Settings → Keys → ADB Keys.',
+      'adb_key_unregistered')
+  }
 }
 
 function routePort(address: unknown): number {
@@ -97,10 +129,11 @@ export class StfAccess implements Access {
       })
       if (!response.ok) {
         await response.body?.cancel()
-        const status = [401, 403, 404].includes(response.status) ? response.status : 502
+        const status = [401, 403, 404, 409].includes(response.status) ? response.status : 502
         throw new HttpError(status, status === 401 ? 'STF access token was rejected' :
           status === 403 ? 'The device must be occupied by your STF account' :
-            status === 404 ? 'The device or STF endpoint was not found' : 'STF API is unavailable')
+            status === 404 ? 'The device or STF endpoint was not found' :
+              status === 409 ? 'The device reservation changed' : 'STF API is unavailable')
       }
       if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
         await response.body?.cancel()
@@ -138,25 +171,18 @@ export class StfAccess implements Access {
     }
   }
 
-  async #email(token: string, signal?: AbortSignal): Promise<string> {
+  async #user(token: string, signal?: AbortSignal): Promise<ObjectValue> {
     const profile = await this.#request(token, '/api/v1/user', 'GET', signal)
-    return field(object(profile.user), 'email')
+    return object(profile.user)
   }
 
-  async #owned(token: string, serial: string, signal?: AbortSignal): Promise<{email: string, device: ObjectValue}> {
-    if (!validSerial(serial)) {
-      throw new HttpError(400, 'Provide a valid Android device serial')
-    }
-    const email = await this.#email(token, signal)
+  async #owned(token: string, serial: string, email: string, signal?: AbortSignal): Promise<ObjectValue> {
     const response = await this.#request(token, `/api/v1/user/devices/${encodeURIComponent(serial)}`, 'GET', signal)
     const device = object(response.device)
-    if (device.serial !== serial || !ownedAndroid(device, email)) {
-      throw new HttpError(403, 'Occupy a ready Android device using your own STF account first')
+    if (device.serial !== serial || deviceState(device, email) !== 'reserved') {
+      throw new HttpError(403, 'The device is no longer held by your own STF account', 'device_unavailable')
     }
-    if (device.automationLeaseId) {
-      throw new HttpError(409, 'The device has an automation lease; occupy it manually in STF first')
-    }
-    return {email, device}
+    return device
   }
 
   #deviceRoute(device: ObjectValue) {
@@ -164,9 +190,10 @@ export class StfAccess implements Access {
     const name = field(provider, 'name')
     const route = this.#providers.get(name)
     if (!route) {
-      throw new HttpError(403, 'The device provider is not configured for remote ADB')
+      throw new HttpError(403, 'The device provider is not configured for remote ADB', 'device_unavailable')
     }
-    const binding = [field(device, 'channel'), field(object(device.owner), 'group'), field(provider, 'channel')]
+    const owner = device.owner === null ? null : object(device.owner)
+    const binding = [field(device, 'channel'), field(provider, 'channel'), owner ? field(owner, 'group') : null]
     return {name, route, binding}
   }
 
@@ -174,19 +201,22 @@ export class StfAccess implements Access {
     const {name, route, binding} = this.#deviceRoute(device)
     const port = routePort(address)
     if (!route.adbPorts.includes(port)) {
-      throw new HttpError(403, 'Remote ADB is outside the configured provider routes')
+      throw new HttpError(403, 'Remote ADB is outside the configured provider routes', 'device_unavailable')
     }
+    const {reservationId} = object(device.owner)
+    const fence = typeof reservationId === 'string' && reservationId ? reservationId : null
     return {
       serial: field(device, 'serial'), email, provider: name, host: route.host, port
-    , binding: JSON.stringify([...binding, address])
+    , ...(fence ? {reservationId: fence} : {})
+    , binding: JSON.stringify([...binding, fence, address])
     }
   }
 
   async list(token: string, signal?: AbortSignal): Promise<AdbDevice[]> {
-    const email = await this.#email(token, signal)
+    const email = field(await this.#user(token, signal), 'email')
     const fields = ['serial', 'marketName', 'name', 'model', 'platform', 'present', 'status', 'ready', 'owner',
-      'provider', 'channel', 'automationLeaseId', 'remoteConnect', 'remoteConnectUrl']
-    const {devices} = await this.#request(token, `/api/v1/user/devices?fields=${fields.join(',')}`, 'GET', signal)
+      'provider', 'channel', 'claimed', 'automationLeaseId', 'remoteConnect', 'remoteConnectUrl']
+    const {devices} = await this.#request(token, `/api/v1/devices?fields=${fields.join(',')}`, 'GET', signal)
     if (!Array.isArray(devices)) {
       throw new HttpError(502, 'STF returned an invalid device list')
     }
@@ -195,14 +225,15 @@ export class StfAccess implements Access {
       try {
         const device = object(row)
         const serial = field(device, 'serial')
-        if (!validSerial(serial) || !ownedAndroid(device, email) || device.automationLeaseId) continue
+        if (!validSerial(serial)) continue
+        const state = deviceState(device, email)
         const {route} = this.#deviceRoute(device)
         if (device.remoteConnect === true && !route.adbPorts.includes(routePort(device.remoteConnectUrl))) continue
         const name = [device.marketName, device.name, device.model]
           .filter((value): value is string => typeof value === 'string')
           .map(value => value.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim().slice(0, 256))
           .find(Boolean) ?? serial
-        available.push({serial, name})
+        available.push({serial, name, state})
       }
       catch (error) {
         if (!(error instanceof HttpError)) throw error
@@ -211,13 +242,60 @@ export class StfAccess implements Access {
     return available
   }
 
-  async open(token: string, serial: string, signal?: AbortSignal): Promise<Target> {
-    const initial = await this.#owned(token, serial, signal)
+  async #reserve(token: string, serial: string, email: string, signal?: AbortSignal): Promise<ObjectValue> {
+    let result: ObjectValue
+    try {
+      result = await this.#request(token,
+        `/api/v1/user/devices/${encodeURIComponent(serial)}/adbReservation`, 'POST', signal)
+    }
+    catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        throw new HttpError(404, 'This STF API cannot reserve the device for ADB', 'adb_reservation_unsupported')
+      }
+      if (error instanceof HttpError && [403, 409].includes(error.status)) {
+        throw new HttpError(409, 'The device is no longer available to reserve', 'device_busy')
+      }
+      throw error
+    }
+    const owner = object(result.owner)
+    if (owner.email !== email) throw new HttpError(409, 'The device reservation changed', 'device_busy')
+    const reservationId = field(owner, 'reservationId')
+    const channel = field(result, 'deviceChannel')
+    // The worker acknowledges its reservation before the processor necessarily publishes it.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const device = await this.#owned(token, serial, email, signal)
+        if (object(device.owner).reservationId !== reservationId || device.channel !== channel) {
+          throw new HttpError(409, 'The device reservation changed', 'device_busy')
+        }
+        return device
+      }
+      catch (error) {
+        if (!(error instanceof HttpError) || ![403, 404].includes(error.status) || attempt === 4) throw error
+        await delay(100, undefined, signal ? {signal} : {})
+      }
+    }
+  }
+
+  async open(token: string, serial: string, signal?: AbortSignal, adbKeyFingerprints: string[] = []): Promise<Target> {
+    if (!validSerial(serial)) {
+      throw new HttpError(400, 'Provide a valid Android device serial')
+    }
+    const user = await this.#user(token, signal)
+    const email = field(user, 'email')
+    const visible = await this.#request(token, `/api/v1/devices/${encodeURIComponent(serial)}`, 'GET', signal)
+    const device = object(visible.device)
+    if (device.serial !== serial) throw new HttpError(404, 'Device not found', 'device_unavailable')
+    const state = deviceState(device, email)
     // Reject incomplete or unknown routes before asking STF to start anything.
-    this.#deviceRoute(initial.device)
+    this.#deviceRoute(device)
+    checkAdbKeys(user, adbKeyFingerprints)
+
+    const initial = state === 'available' ? await this.#reserve(token, serial, email, signal) : device
+    this.#deviceRoute(initial)
     const response = await this.#request(token,
       `/api/v1/user/devices/${encodeURIComponent(serial)}/remoteConnect`, 'POST', signal)
-    const target = this.#target(initial.email, initial.device, response.remoteConnectUrl)
+    const target = this.#target(email, initial, response.remoteConnectUrl)
     // Ownership, worker or port assignment may change while Remote ADB is starting.
     for (let attempt = 0; ; attempt++) {
       try {
@@ -236,7 +314,8 @@ export class StfAccess implements Access {
   }
 
   async check(token: string, target: Target, signal?: AbortSignal): Promise<void> {
-    const {email, device} = await this.#owned(token, target.serial, signal)
+    const email = field(await this.#user(token, signal), 'email')
+    const device = await this.#owned(token, target.serial, email, signal)
     if (device.remoteConnect !== true) {
       throw new RemoteStoppedError()
     }

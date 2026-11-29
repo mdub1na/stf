@@ -145,25 +145,26 @@ function getUserDeviceBySerial(req: ApiRequest, res: Response) {
   }, 'read')
 }
 
-function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
-  var serial = req.hasOwnProperty('body') ? req.body.serial : req.swagger.params.serial.value
-  var timeout = req.hasOwnProperty('body') ? req.body.timeout ||
-                                             null : req.swagger.params.timeout.value || null
-  const leaseId = req.body?.leaseId || null
-  if (leaseId && (typeof leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(leaseId) ||
-      (timeout !== null && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)))) {
-    apiutil.respond(res, 400, 'Invalid automation lease ID')
-    return
-  }
+function captureUserDevice(
+  req: ApiRequest
+, res: Response
+, serial: string
+, timeout: number | null
+, usage: 'automation' | 'adb'
+, leaseId: string | null
+) {
   const lock: ApiLock = {}
+  const deviceRequest = {swagger: req.swagger, user: req.user, body: {serial}}
 
-  lockutil.lockGenericDevice(req, res, lock, dbapi.lockDeviceByCurrent)
+  return lockutil.lockGenericDevice(deviceRequest, res, lock, dbapi.lockDeviceByCurrent)
     .then(function(lockingSuccessed) {
       if (lockingSuccessed) {
         const device = lock.device!
 
         datautil.normalize(device, req.user)
-        if (!deviceutil.isAddable(device, req.user)) {
+        if (!deviceutil.isAddable(device, req.user) || (usage === 'adb' &&
+            (device.platform !== 'Android' || device.status !== wire.DeviceStatus.ONLINE ||
+            device.automationLeaseId))) {
           lockutil.unlockDevice(lock)
           res.status(403).json({
             success: false
@@ -187,7 +188,8 @@ function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
         messageListener = wirerouter()
           .on(wire.JoinGroupMessage, function(channel, message) {
             if (message.serial === serial && message.owner.email === req.user.email &&
-                (message.leaseId || null) === leaseId) {
+                (message.leaseId || null) === leaseId && (usage !== 'adb' ||
+                  (message.usage === usage && message.owner.group === req.user.group))) {
               clearTimeout(responseTimer)
               req.options.channelRouter.removeListener(wireutil.global, messageListener)
               lockutil.unlockDevice(lock)
@@ -204,7 +206,6 @@ function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
           .handler()
 
         req.options.channelRouter.on(wireutil.global, messageListener)
-        var usage = 'automation'
 
         req.options.push.send([
           device.channel
@@ -233,6 +234,23 @@ function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
       lockutil.unlockDevice(lock)
       apiutil.internalError(res, `Failed to take control of ${serial} device: `, err.stack)
     })
+}
+
+function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
+  const serial = req.hasOwnProperty('body') ? req.body.serial : req.swagger.params.serial.value
+  const timeout = req.hasOwnProperty('body') ? req.body.timeout ||
+                                              null : req.swagger.params.timeout.value || null
+  const leaseId = req.body?.leaseId || null
+  if (leaseId && (typeof leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(leaseId) ||
+      (timeout !== null && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)))) {
+    apiutil.respond(res, 400, 'Invalid automation lease ID')
+    return
+  }
+  captureUserDevice(req, res, serial, timeout, 'automation', leaseId)
+}
+
+function reserveAdbDevice(req: ApiRequest, res: Response) {
+  return captureUserDevice(req, res, req.swagger.params.serial.value, null, 'adb', null)
 }
 
 function automationLeaseOperation(
@@ -675,6 +693,7 @@ export {
   getUser
 , getUserDevices
 , addUserDevice
+, reserveAdbDevice
 , getUserDeviceBySerial
 , deleteUserDeviceBySerial
 , renewAutomationLease

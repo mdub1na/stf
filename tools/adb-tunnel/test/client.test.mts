@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
 import {once} from 'node:events'
-import {chmod, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
+import {chmod, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
+import {createRequire, syncBuiltinESMExports} from 'node:module'
 import net from 'node:net'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -50,6 +52,8 @@ async function fixture(options: {
   ticketMs?: number
   sessionMs?: number
   deviceList?: unknown
+  sessionError?: {status: number, payload: unknown}
+  expectedFingerprints?: string[]
 } = {}) {
   const calls: Array<{method: string, url: string, authorization: string}> = []
   const sockets: net.Socket[] = []
@@ -78,7 +82,13 @@ async function fixture(options: {
     let body = ''
     request.on('data', chunk => { body += chunk })
     request.on('end', () => {
-      assert.deepEqual(JSON.parse(body), {serial: 'PHONE'})
+      assert.deepEqual(JSON.parse(body), {serial: 'PHONE',
+        ...(options.expectedFingerprints ? {adbKeyFingerprints: options.expectedFingerprints} : {})})
+      if (options.sessionError) {
+        response.writeHead(options.sessionError.status, {'Content-Type': 'application/json'})
+          .end(JSON.stringify(options.sessionError.payload))
+        return
+      }
       const websocketUrl = options.streamUrl ? options.streamUrl(origin) :
         `${origin.replace(/^http/, 'ws')}/adb-tunnel/v1/sessions/session1/stream`
       response.writeHead(200, {'Content-Type': 'application/json'}).end(JSON.stringify({
@@ -147,14 +157,18 @@ async function fixture(options: {
 describe('STF ADB device list client', () => {
   it('uses verified HTTPS and emits only printable device details', async () => {
     const server = await fixture({tls: 'valid', deviceList: {devices: [
-      {serial: 'PHONE', name: 'Galaxy\nFold\x1b', ignoredToken: accessToken}
+      {serial: 'PHONE', name: 'Galaxy\nFold\x1b', ignoredToken: accessToken, state: 'available'},
+      {serial: 'OLD-PHONE', name: 'Legacy phone'}
     ]}})
     try {
       const options = {server: server.clientOptions.server, token: accessToken}
       await assert.rejects(listAdbDevices(options), /verified connection/)
       assert.deepEqual(server.calls, [])
       const devices = await listAdbDevices({...options, caFile: join(directory, 'valid.pem')})
-      assert.deepEqual(devices, [{serial: 'PHONE', name: 'Galaxy Fold'}])
+      assert.deepEqual(devices, [
+        {serial: 'PHONE', name: 'Galaxy Fold', state: 'available'},
+        {serial: 'OLD-PHONE', name: 'Legacy phone'}
+      ])
       assert.deepEqual(server.calls, [{method: 'GET', url: '/adb-tunnel/v1/devices',
         authorization: `Bearer ${accessToken}`}])
       assert.deepEqual(server.adbCalls, [])
@@ -186,6 +200,80 @@ describe('STF ADB device list client', () => {
 })
 
 describe('STF ADB tunnel client', () => {
+  it('uses fixed diagnostics for gateway key errors and hides unknown response details', async () => {
+    for (const [code, message] of [
+      ['adb_key_missing', /no registered ADB key.*Settings.*ADB Keys/],
+      ['adb_key_unregistered', /did not recognize.*ADB public key.*Settings.*ADB Keys/],
+      ['device_busy', /Android device is busy/],
+      ['device_unavailable', /Android device is unavailable/],
+      ['adb_reservation_unsupported', /requires a device reservation in the web UI/],
+      ['unrecognized', /HTTP 409/]
+    ] as const) {
+      const server = await fixture({sessionError: {status: 409, payload: {code, error: accessToken}}})
+      try {
+        await assert.rejects(connectTunnel(server.clientOptions), (error: Error) => {
+          assert.match(error.message, message)
+          assert.doesNotMatch(error.message, new RegExp(accessToken))
+          return true
+        })
+        assert.deepEqual(server.adbCalls, [])
+        assert.equal(server.calls.length, 1)
+      }
+      finally {
+        await server.close()
+      }
+    }
+  })
+
+  it('submits only an identified public fingerprint and explains an SDK authentication failure',
+    {skip: process.platform === 'win32'}, async t => {
+      const home = await mkdtemp(join(directory, 'sdk-home-'))
+      const adb = join(home, 'adb')
+      await mkdir(join(home, '.android'))
+      const key = Buffer.alloc(524)
+      key.writeUInt32LE(64)
+      const fingerprint = createHash('md5').update(key).digest('hex').match(/../g)!.join(':')
+      await writeFile(join(home, '.android', 'adbkey.pub'), `${key.toString('base64')} user@local\n`)
+      await writeFile(adb, `#!/bin/sh
+if [ "$1" = version ]; then
+  printf 'Android Debug Bridge version 1.0.41\\n'
+elif [ "$5" = connect ]; then
+  printf 'failed to authenticate to %s\\n' "$6"
+  printf '%s\\n' ${accessToken} >&2
+fi
+`, {mode: 0o700})
+      const server = await fixture({expectedFingerprints: [fingerprint]})
+      const os = createRequire(import.meta.url)('node:os') as typeof import('node:os')
+      const homedir = t.mock.method(os, 'homedir', () => home)
+      syncBuiltinESMExports()
+      const createConnection = net.createConnection
+      t.mock.method(net, 'createConnection', (...args: unknown[]) => {
+        const address = args[0] as net.NetConnectOpts | undefined
+        if (address && 'port' in address && address.port === 5037) {
+          const socket = new net.Socket()
+          process.nextTick(() => socket.emit('error', Object.assign(new Error('fixture'), {
+            code: 'ECONNREFUSED'
+          })))
+          return socket
+        }
+        return Reflect.apply(createConnection, net, args)
+      })
+      try {
+        await assert.rejects(connectTunnel({server: server.clientOptions.server, serial: 'PHONE',
+          token: accessToken, adb, connectTimeoutMs: 3000}), (error: Error) => {
+          assert.match(error.message, /could not authenticate.*Settings.*ADB Keys/)
+          assert.doesNotMatch(error.message, new RegExp(accessToken))
+          return true
+        })
+        assert.equal(server.calls.at(-1)?.method, 'DELETE')
+      }
+      finally {
+        homedir.mock.restore()
+        syncBuiltinESMExports()
+        await server.close()
+      }
+    })
+
   it('opens the verified stream before binding and cancels an unfinished bind promptly', async t => {
     const server = await fixture()
     const controller = new AbortController()

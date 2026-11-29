@@ -44,7 +44,7 @@ async function fixture(t: TestContext, overrides: Partial<Parameters<typeof crea
   echo.listen(0, '127.0.0.1')
   await once(echo, 'listening')
   const target: Target = {
-    serial: 'phone-1', email: 'developer@example.test', host: '127.0.0.1',
+    serial: 'phone-1', email: 'developer@example.test', reservationId: 'reservation-1', host: '127.0.0.1',
     port: (echo.address() as net.AddressInfo).port, provider: 'test-provider', binding: 'lease-1'
   }
   let valid = true
@@ -130,6 +130,24 @@ test('lists ADB devices for a STF bearer token without opening a tunnel', async 
   assert.equal(f.connections, 0)
 })
 
+test('forwards valid ADB fingerprints and returns a structured registration error', async t => {
+  const f = await fixture(t)
+  const fingerprint = Array(16).fill('ab').join(':')
+  let requests = 0
+  f.access.open = async (_token, _serial, _signal, keys) => {
+    requests++
+    assert.deepEqual(keys, [fingerprint])
+    throw new HttpError(403, 'Register an ADB key in STF', 'adb_key_unregistered')
+  }
+  const rejected = await f.request({serial: f.target.serial, adbKeyFingerprints: ['invalid-key']})
+  assert.equal(rejected.status, 400)
+  assert.equal(requests, 0)
+  const response = await f.request({serial: f.target.serial, adbKeyFingerprints: [fingerprint]})
+  assert.equal(response.status, 403)
+  assert.deepEqual(await response.json(), {error: 'Register an ADB key in STF', code: 'adb_key_unregistered'})
+  assert.equal(requests, 1)
+})
+
 test('native HTTP/WS flow forwards binary ADB through the server-resolved target', async t => {
   const f = await fixture(t)
   const health = await fetch(`${f.base}/healthz`)
@@ -141,7 +159,9 @@ test('native HTTP/WS flow forwards binary ADB through the server-resolved target
   assert.ok(!session.websocketUrl.includes(session.ticket))
   assert.ok(!session.websocketUrl.includes('stf-user-token'))
   const ws = await f.connect(session)
-  assert.deepEqual(await f.active(), {devices: [{serial: f.target.serial, ownerEmail: f.target.email}]})
+  assert.deepEqual(await f.active(), {devices: [{
+    serial: f.target.serial, ownerEmail: f.target.email, reservationId: f.target.reservationId
+  }]})
   const payload = adbPacket('CNXN', 'host::\0', 0x01000001, 1024 * 1024)
   const message = once(ws, 'message')
   ws.send(payload)

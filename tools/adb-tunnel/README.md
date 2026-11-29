@@ -15,7 +15,7 @@ public-ingress deployment and Android Studio GUI validation remain pending.
 - Node.js 22.18 or newer when running from source.
 - An STF personal access token. The `stc auth` commands require macOS Keychain.
 - For remote ADB, the Android SDK `adb` executable used by Android Studio and an
-  Android device occupied by the same STF account.
+  Android device available to the same STF account.
 - For remote ADB, the workstation's **public** ADB key registered in STF.
   Keep its private key on the workstation.
 - A gateway in the provider network, behind an HTTPS ingress with a valid
@@ -91,7 +91,8 @@ against its allowlist. Device-to-port assignments can change after restart.
 
 ## List and connect devices
 
-After signing in and occupying a phone in STF, run:
+After signing in and adding your public ADB key in STF Settings under **Keys**,
+run:
 
 ```sh
 stc adb list
@@ -99,22 +100,26 @@ stc adb connect DEVICE_SERIAL
 ```
 
 Both commands read the farm and token from Keychain and use the farm's HTTPS
-gateway route. The list shows online, ready Android devices reserved by your account
-with an eligible provider route. Use `--adb /path/to/platform-tools/adb` to
-select the SDK executable used by Android Studio. From source, replace `stc`
-with `node tools/adb-tunnel/stc.mts`.
+gateway route. The list shows online, ready Android devices that are available
+or reserved by your account and have an eligible provider route. `connect`
+checks your ADB key registration and reserves an available device in STF. Use
+`--adb /path/to/platform-tools/adb` to select the SDK executable used by Android
+Studio. From source, replace `stc` with `node tools/adb-tunnel/stc.mts`.
 
 The STF card shows **ADB** while the gateway has an attached tunnel. With
 `STF_ADB_TUNNEL_GATEWAY_URL` configured on the STF app, the browser refreshes
 this status automatically. The app uses the private gateway origin and returns
-status to the device owner and administrators who can see the device.
+only the status of devices visible to the signed-in user. The reservation owner
+can open manual control in STF. Other users with access to the device see
+**Busy** and **ADB**. An administrator can use **Stop Using** to release the
+reservation and end the tunnel.
 
 The CLI requests a session, establishes WSS with certificate/hostname validation,
 opens a random `127.0.0.1` port and calls the SDK's ordinary
 `adb -H 127.0.0.1 -P 5037 connect 127.0.0.1:PORT`. Pick that device in Android
-Studio and leave the CLI running. `Ctrl+C` disconnects only that endpoint and
-closes its gateway session; it does not release the phone or stop someone else's
-ADB server. A read-only version check refuses an incompatible local server
+Studio and leave the CLI running. `Ctrl+C` disconnects that endpoint and
+closes its gateway session. Use **Stop Using** in STF to release the phone.
+A read-only version check refuses an incompatible local server
 instead of deliberately restarting it. The local listener assumes a trusted
 workstation, like the local ADB server itself.
 
@@ -127,9 +132,12 @@ on POSIX) or the `STF_ACCESS_TOKEN` environment variable.
 
 ## Session and access behavior
 
-1. The gateway calls STF's `/api/v1/user` and
-   `/api/v1/user/devices/{serial}` using the caller's token. It requires the exact
-   owner email, even for administrators, plus a present/ready Android device.
+1. The gateway checks `/api/v1/user` for the account and its registered ADB
+   keys. It lists devices in the caller's groups through `/api/v1/devices`.
+   When connecting to a free device it requests a reservation through
+   `/api/v1/user/devices/{serial}/adbReservation`. The STF API must support this
+   route. Connection requires the exact owner email, even for administrators,
+   plus a present, online and ready Android device.
 2. It starts STF Remote ADB and verifies the owner, worker, provider and route
    again before issuing a short-lived connection ticket.
 3. The ticket is sent in a WebSocket Authorization header and consumed once,
@@ -153,11 +161,10 @@ Deleting an ADB public key from STF settings is not an immediate revocation of
 keys cached by the old bridge. Stop Remote ADB, release the device or revoke the
 STF access token to end this prototype's access.
 
-The old STF owner group is a persistent **user channel**, not a unique lease
-generation. This prototype cannot detect every rapid release/reacquire by the
-same account between polls while a ticket is unused. Short ticket lifetime and
-fresh authorization bound that window; exact generation fencing needs an STF
-lease epoch or event integration. Do not describe this as an atomic lease lock.
+The gateway binds the tunnel to the STF reservation ID when a provider reports
+one. For older workers that omit it, ownership, worker and route checks still
+apply. A new reservation through `adbReservation` requires a reservation ID
+and a matching worker channel.
 
 ## ADB compatibility boundary
 

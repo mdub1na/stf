@@ -78,7 +78,7 @@ const DeviceTile = memo(function DeviceTile({device, actions, adbActive}: {
         </a> :
         <div className={classes.tileLink}>{content}</div>}
       <div className={classes.tileFooter}>
-        <StatusButton device={device} actions={actions} />
+        <StatusButton device={device} actions={actions} adbActive={adbActive} />
         {device.owner && (
           <Group gap={4} wrap='nowrap' className={classes.owner}>
             <IconUser size={12} />
@@ -99,7 +99,7 @@ const DeviceTile = memo(function DeviceTile({device, actions, adbActive}: {
   }
 
   return (
-    <DeviceContextMenu device={device} control={control} onStopUsing={() => actions.stop(device)}>
+    <DeviceContextMenu device={device} control={control} onStopUsing={() => actions.stop(device, adbActive)}>
       {tile}
     </DeviceContextMenu>
   )

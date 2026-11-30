@@ -3,6 +3,7 @@
 **/
 
 import util from 'util'
+import {setTimeout as delay} from 'node:timers/promises'
 
 import _ from 'lodash'
 import Promise from 'bluebird'
@@ -12,13 +13,17 @@ import dbapi from '../../../db/api.js'
 import logger from '../../../util/logger.js'
 import datautil from '../../../util/datautil.js'
 import deviceutil from '../../../util/deviceutil.js'
+import {
+  automationReleaseTimeoutMs, iosAutomationCaptureTimeoutMs, iosScreenLifecycleCaptureTimeoutMs
+, iosScreenWakeFailed, isAutomationLeaseTimeout
+} from '../../../util/automation-lease.js'
 import wire from '../../../wire/index.js'
 import wireutil from '../../../wire/util.js'
 import wirerouter from '../../../wire/router.js'
 
 import apiutil from '../../../util/apiutil.js'
 import jwtutil from '../../../util/jwtutil.js'
-import type {AccessTokenDocument, DeviceDocument} from '../../../types/stf.js'
+import type {AccessTokenDocument, DeviceDocument, UserDocument} from '../../../types/stf.js'
 import lockutil from '../../../util/lockutil.js'
 import type {Response} from 'express'
 import type {
@@ -32,6 +37,14 @@ import type {
 var adb = adbutil()
 
 var log = logger.createLogger('api:controllers:user')
+
+function reservationTimeout(device: DeviceDocument, screenLifecycle = false) {
+  // The iOS provider drains CoreDevice and hands WDA over before acknowledging.
+  if (device.platform === 'iOS') {
+    return screenLifecycle ? iosScreenLifecycleCaptureTimeoutMs : iosAutomationCaptureTimeoutMs
+  }
+  return 5000
+}
 
 function getUser(req: ApiRequest, res: Response) {
   // delete req.user.groups.lock
@@ -76,17 +89,14 @@ function getUserDevices(req: ApiRequest, res: Response) {
     })
 }
 
-// Every device endpoint below opens the same way: find a device this user can see, and refuse
-// unless they are the one using it. Only the wording of the refusal differs, so the 404, the 403
-// and the 500 are all the helper's to answer.
-function withOwnedDevice(
+function withVisibleDevice(
   req: ApiRequest
 , res: Response
 , serial: string
-, notOwnedMessage: string
-, handler: (device: DeviceDocument) => void
-, access: 'manual' | 'read' | 'automation' = 'manual'
+, handler: (device: DeviceDocument) => unknown
 ) {
+  const fail = (err: Error) =>
+    apiutil.internalError(res, 'Failed to load device "%s": ', serial, err.stack)
   return dbapi.loadDevice(req.user.groups.subscribed, serial)
     .then(function(cursor) {
       cursor.next(function(err: Error, device: DeviceDocument) {
@@ -96,34 +106,33 @@ function withOwnedDevice(
         }
 
         datautil.normalize(device, req.user)
-        if (access === 'automation') {
-          if (device.owner && device.owner.email !== req.user.email) {
-            apiutil.respond(res, 403, notOwnedMessage)
-            return
-          }
-          if (!device.present || !device.ready || !device.owner) {
-            apiutil.respond(res, 409, 'Stale automation lease')
-            return
-          }
-          handler(device)
-          return
-        }
-        if (!deviceutil.isOwnedByUser(device, req.user)) {
-          apiutil.respond(res, 403, notOwnedMessage)
-          return
-        }
-
-        if (device.automationLeaseId && access === 'manual') {
-          apiutil.respond(res, 409,
-            'Device has a coordinator lease; use its fenced automation release endpoint')
-          return
-        }
-        handler(device)
+        Promise.try(() => handler(device)).catch(fail)
       })
     })
-    .catch(function(err) {
-      apiutil.internalError(res, 'Failed to load device "%s": ', serial, err.stack)
-    })
+    .catch(fail)
+}
+
+function withOwnedDevice(
+  req: ApiRequest
+, res: Response
+, serial: string
+, notOwnedMessage: string
+, handler: (device: DeviceDocument) => void
+, access: 'manual' | 'read' = 'manual'
+) {
+  return withVisibleDevice(req, res, serial, device => {
+    if (!deviceutil.isOwnedByUser(device, req.user)) {
+      apiutil.respond(res, 403, notOwnedMessage)
+      return
+    }
+
+    if (device.automationLeaseId && access === 'manual') {
+      apiutil.respond(res, 409,
+        'Device has a coordinator lease; use its fenced automation release endpoint')
+      return
+    }
+    handler(device)
+  })
 }
 
 function getUserDeviceBySerial(req: ApiRequest, res: Response) {
@@ -145,55 +154,101 @@ function getUserDeviceBySerial(req: ApiRequest, res: Response) {
   }, 'read')
 }
 
-function captureUserDevice(
+function authorizeAutomationLease(
+  req: ApiRequest<AddUserDeviceBody | AutomationLeaseBody>, res: Response
+) {
+  if (req.options.automationLeaseAccounts?.includes(req.user.email)) {
+    return true
+  }
+  apiutil.respond(res, 403, 'Managed automation leases require an authorized service account')
+  return false
+}
+
+async function captureUserDevice(
   req: ApiRequest
 , res: Response
-, serial: string
-, timeout: number | null
-, usage: 'automation' | 'adb'
-, leaseId: string | null
+, capture: {
+    serial: string
+    timeout: number | null
+    usage: 'automation' | 'adb'
+    leaseId: string | null
+    screenLifecycle?: boolean
+  }
 ) {
+  const {serial, timeout, usage, leaseId, screenLifecycle} = capture
   const lock: ApiLock = {}
-  const deviceRequest = {swagger: req.swagger, user: req.user, body: {serial}}
+  let settled = false
+  let cleanupWait: (() => void) | undefined
+  const cleanup = () => {
+    const pending = !settled
+    if (pending) {
+      settled = true
+      res.off('close', cleanup)
+      cleanupWait?.()
+    }
+    // A pending DB call can acquire the lock after the response has closed.
+    const device = lock.device
+    if (device) {
+      delete lock.device
+      lockutil.unlockDevice({device})
+    }
+    return pending
+  }
+  if (res.destroyed) {
+    return
+  }
+  res.once('close', cleanup)
 
-  return lockutil.lockGenericDevice(deviceRequest, res, lock, dbapi.lockDeviceByCurrent)
-    .then(function(lockingSuccessed) {
-      if (lockingSuccessed) {
-        const device = lock.device!
+  const deviceRequest = {swagger: req.swagger, user: req.user, body: {serial}}
+  await lockutil.lockGenericDevice(deviceRequest, res, lock, dbapi.lockDeviceByCurrent)
+    .then(async function(lockingSuccessed) {
+      if (!lockingSuccessed || settled || res.destroyed) {
+        cleanup()
+      }
+      else {
+        const device: DeviceDocument & {claimed?: boolean} = lock.device!
 
         datautil.normalize(device, req.user)
         if (!deviceutil.isAddable(device, req.user) || (usage === 'adb' &&
-            (device.platform !== 'Android' || device.status !== wire.DeviceStatus.ONLINE ||
-            device.automationLeaseId))) {
-          lockutil.unlockDevice(lock)
+            (device.platform !== 'Android' || device.automationLeaseId || device.claimed))) {
+          cleanup()
           res.status(403).json({
             success: false
           , description: 'Device is being used or not available'
           })
           return
         }
+        const released = leaseId &&
+          await dbapi.hasDeviceAutomationRelease(serial, req.user.email, leaseId)
+        if (settled || res.destroyed) {
+          cleanup()
+          return
+        }
+        if (released) {
+          cleanup()
+          apiutil.respond(res, 409, 'Automation lease ID was already released')
+          return
+        }
 
-        var messageListener: MessageListener
+        const responseChannel = device.platform === 'iOS' && leaseId ? 'txn_' + uuid.v4() : null
 
-        // Timer will be called if no JoinGroupMessage is received till 5 seconds
-        var responseTimer = setTimeout(function() {
-          req.options.channelRouter.removeListener(wireutil.global, messageListener)
-          lockutil.unlockDevice(lock)
-          return res.status(504).json({
+        // Stop waiting if the provider has not acknowledged the reservation.
+        const responseTimer = setTimeout(function() {
+          if (cleanup() && !res.destroyed) {
+            res.status(504).json({
               success: false
             , description: 'Device is not responding'
-          })
-        }, 5000)
+            })
+          }
+        }, reservationTimeout(device, screenLifecycle))
 
-        messageListener = wirerouter()
+        const messageListener = wirerouter()
           .on(wire.JoinGroupMessage, function(channel, message) {
-            if (message.serial === serial && message.owner.email === req.user.email &&
-                (message.leaseId || null) === leaseId && (usage !== 'adb' ||
-                  (message.usage === usage && message.owner.group === req.user.group))) {
-              clearTimeout(responseTimer)
-              req.options.channelRouter.removeListener(wireutil.global, messageListener)
-              lockutil.unlockDevice(lock)
-
+            if (String(channel) === wireutil.global && message.serial === serial &&
+                message.owner.email === req.user.email && (message.leaseId || null) === leaseId &&
+                (usage !== 'adb' ||
+                  (message.usage === usage && message.owner.group === req.user.group)) &&
+                cleanup() && !res.destroyed) {
               res.json({
                 success: true
               , description: 'Device successfully added'
@@ -203,84 +258,165 @@ function captureUserDevice(
               })
             }
           })
+          .on(wire.TransactionDoneMessage, function(channel, message) {
+            // Only a confirmed pre-capture wake refusal can resolve a failed transaction.
+            if (String(channel) === responseChannel && message.source === serial &&
+                message.success === false && message.data === iosScreenWakeFailed &&
+                cleanup() && !res.destroyed) {
+              res.status(409).json({success: false, code: iosScreenWakeFailed
+                , description: 'iPhone screen could not be unlocked'})
+            }
+          })
           .handler()
 
+        cleanupWait = () => {
+          clearTimeout(responseTimer)
+          req.options.channelRouter.removeListener(wireutil.global, messageListener)
+          if (responseChannel) {
+            req.options.channelRouter.removeListener(responseChannel, messageListener)
+            req.options.sub.unsubscribe(responseChannel)
+          }
+        }
         req.options.channelRouter.on(wireutil.global, messageListener)
-
-        req.options.push.send([
-          device.channel
-        , wireutil.envelope(
-            new wire.GroupMessage(
-              new wire.OwnerMessage(
-                req.user.email
-              , req.user.name
-              , req.user.group
-              )
-            , timeout
-            , wireutil.toDeviceRequirements({
-              serial: {
-                value: serial
-              , match: 'exact'
-              }
-            })
-            , usage
-            , leaseId
-            )
-          )
-        ])
+        if (responseChannel) {
+          req.options.channelRouter.on(responseChannel, messageListener)
+          req.options.sub.subscribe(responseChannel)
+        }
+        if (res.destroyed) {
+          cleanup()
+          return
+        }
+        const group = new wire.GroupMessage(
+          new wire.OwnerMessage(req.user.email, req.user.name, req.user.group)
+        , timeout
+        , wireutil.toDeviceRequirements({serial: {value: serial, match: 'exact'}})
+        , usage
+        , leaseId
+        , device.platform === 'iOS' && screenLifecycle === true ? true : null
+        )
+        req.options.push.send([device.channel, responseChannel ?
+          wireutil.transaction(responseChannel, group) : wireutil.envelope(group)])
       }
     })
     .catch(function(err) {
-      lockutil.unlockDevice(lock)
-      apiutil.internalError(res, `Failed to take control of ${serial} device: `, err.stack)
+      if (cleanup() && !res.destroyed) {
+        apiutil.internalError(res, `Failed to take control of ${serial} device: `, err.stack)
+      }
     })
 }
 
 function addUserDevice(req: ApiRequest<AddUserDeviceBody>, res: Response) {
-  const serial = req.hasOwnProperty('body') ? req.body.serial : req.swagger.params.serial.value
-  const timeout = req.hasOwnProperty('body') ? req.body.timeout ||
-                                              null : req.swagger.params.timeout.value || null
-  const leaseId = req.body?.leaseId || null
-  if (leaseId && (typeof leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(leaseId) ||
-      (timeout !== null && (!Number.isInteger(timeout) || timeout <= 0 || timeout > 2147483647)))) {
-    apiutil.respond(res, 400, 'Invalid automation lease ID')
+  var serial = req.hasOwnProperty('body') ? req.body.serial : req.swagger.params.serial.value
+  const requestedTimeout = (req.hasOwnProperty('body') ? req.body.timeout :
+    req.swagger.params.timeout.value) ?? null
+  const leaseId = req.body?.leaseId ?? null
+  const screenLifecycle = req.body?.screenLifecycle
+  if (Object.hasOwn(req.body || {}, 'screenLifecycle') &&
+      (typeof screenLifecycle !== 'boolean' || leaseId === null)) {
+    apiutil.respond(res, 400, 'Screen lifecycle requires a managed automation lease')
     return
   }
-  captureUserDevice(req, res, serial, timeout, 'automation', leaseId)
+  if (leaseId !== null) {
+    if (!authorizeAutomationLease(req, res)) {
+      return
+    }
+    if (typeof leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(leaseId) ||
+        (requestedTimeout !== null && !isAutomationLeaseTimeout(requestedTimeout))) {
+      apiutil.respond(res, 400, 'Invalid automation lease ID or timeout')
+      return
+    }
+  }
+  captureUserDevice(req, res, {
+    serial, timeout: requestedTimeout || null, usage: 'automation', leaseId
+  , screenLifecycle: screenLifecycle === true
+  })
 }
 
 function reserveAdbDevice(req: ApiRequest, res: Response) {
-  return captureUserDevice(req, res, req.swagger.params.serial.value, null, 'adb', null)
+  return captureUserDevice(req, res, {
+    serial: req.swagger.params.serial.value, timeout: null, usage: 'adb', leaseId: null
+  })
 }
 
 function automationLeaseOperation(
   req: ApiRequest<AutomationLeaseBody>, res: Response, action: 'renew' | 'release'
 ) {
+  if (action === 'renew' && !authorizeAutomationLease(req, res)) {
+    return
+  }
   const {leaseId, timeout} = req.body || {}
   if (typeof leaseId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(leaseId) ||
-      (action === 'renew' &&
-        (!Number.isInteger(timeout) || timeout! <= 0 || timeout! > 2147483647))) {
+      (action === 'renew' && !isAutomationLeaseTimeout(timeout))) {
     apiutil.respond(res, 400, 'Invalid automation lease request')
     return
   }
   const serial = req.swagger.params.serial.value
-  withOwnedDevice(req, res, serial, 'Device is not owned by you', function(device) {
-    if (device.usage !== 'automation' || device.automationLeaseId !== leaseId) {
+  const releasing = action === 'release'
+  const hasReceipt = () => dbapi.hasDeviceAutomationRelease(serial, req.user.email, leaseId)
+  withVisibleDevice(req, res, serial, async device => {
+    if (releasing && await hasReceipt()) {
+      res.json({success: true, leaseId})
+      return
+    }
+    if (device.owner && device.owner.email !== req.user.email) {
+      apiutil.respond(res, 403, 'Device is not owned by you')
+      return
+    }
+    if (!device.present || !device.ready || !device.owner || device.usage !== 'automation' ||
+        device.automationLeaseId !== leaseId) {
       apiutil.respond(res, 409, 'Stale automation lease')
       return
     }
     const responseChannel = 'txn_' + uuid.v4()
+    const pending = new AbortController()
     const cleanup = () => {
+      if (pending.signal.aborted) {
+        return
+      }
+      pending.abort()
       clearTimeout(timer)
+      res.off('close', cleanup)
       req.options.channelRouter.removeListener(responseChannel, listener)
       req.options.sub.unsubscribe(responseChannel)
     }
     const timer = setTimeout(() => {
       cleanup()
       apiutil.respond(res, 504, 'Device is not responding')
-    }, 5000)
+    }, releasing ? automationReleaseTimeoutMs : 5000)
     const listener = wirerouter().on(wire.TransactionDoneMessage, (_channel, message) => {
       if (message.source !== serial) {
+        return
+      }
+      if (releasing) {
+        req.options.channelRouter.removeListener(responseChannel, listener)
+        const confirm = async() => {
+          let retryMs = 50
+          // A different STF processor may still be committing the matching LeaveGroup.
+          while (!pending.signal.aborted) {
+            const released = await hasReceipt()
+            if (pending.signal.aborted) {
+              return
+            }
+            if (released || !message.success) {
+              cleanup()
+              if (released) {
+                res.json({success: true, leaseId})
+              }
+              else {
+                apiutil.respond(res, 409, message.data || 'Stale automation lease')
+              }
+              return
+            }
+            await delay(retryMs, null, {signal: pending.signal})
+            retryMs = Math.min(500, retryMs * 2)
+          }
+        }
+        confirm().catch(error => {
+          if (!pending.signal.aborted) {
+            cleanup()
+            apiutil.internalError(res, 'Failed to confirm automation release: ', error.stack)
+          }
+        })
         return
       }
       cleanup()
@@ -291,6 +427,7 @@ function automationLeaseOperation(
       const body = message.body ? JSON.parse(message.body) : {}
       res.json({success: true, leaseId, ...body})
     }).handler()
+    res.once('close', cleanup)
     req.options.sub.subscribe(responseChannel)
     req.options.channelRouter.on(responseChannel, listener)
     req.options.push.send([device.channel, wireutil.transaction(responseChannel,
@@ -298,7 +435,7 @@ function automationLeaseOperation(
         req.user.email, req.user.name, req.user.group
       ), leaseId, action, timeout)
     )])
-  }, 'automation')
+  })
 }
 
 function renewAutomationLease(req: ApiRequest<AutomationLeaseBody>, res: Response) {
@@ -327,14 +464,14 @@ function deleteUserDeviceBySerial(req: ApiRequest, res: Response) {
     }
     var messageListener: MessageListener
 
-    // Timer will be called if no LeaveGroupMessage is received till 5 seconds
+    // Stop waiting if the provider has not acknowledged release.
     var responseTimer = setTimeout(function() {
       req.options.channelRouter.removeListener(wireutil.global, messageListener)
       return res.status(504).json({
           success: false
         , description: 'Device is not responding'
       })
-    }, 5000)
+    }, reservationTimeout(device))
 
     messageListener = wirerouter()
       .on(wire.LeaveGroupMessage, function(channel, message) {
@@ -525,57 +662,102 @@ function getUserAccessTokens(req: ApiRequest, res: Response) {
     })
 }
 
+class InvalidAdbKeyError extends Error {}
+
+// An added key goes to every device, like the websocket does, so a connection waiting on a device
+// nobody owns gets let in too. A removed key only matters to the devices the user controls.
+function adbKeysUpdated(req: ApiRequest, removedFingerprint?: string) {
+  req.options.push.send([
+    removedFingerprint ? req.user.group : wireutil.global
+  , wireutil.envelope(new wire.AdbKeysUpdatedMessage(removedFingerprint))
+  ])
+}
+
 function addAdbPublicKey(req: ApiRequest, res: Response) {
   var data = req.swagger.params.adb.value
-  Promise.resolve(adb.util.parsePublicKey(data.publickey))
+  Promise.try(function() {
+    return adb.util.parsePublicKey(data.publickey)
+  })
+    .catch(function(err) {
+      throw new InvalidAdbKeyError(err.message)
+    })
     .then(function(key) {
       return dbapi.lookupUsersByAdbKey(key.fingerprint)
         .then(function(cursor) {
           return cursor.toArray()
         })
-        .then(function(users) {
-          return {
-            key: {
-              title: data.title || key.comment
-            , fingerprint: key.fingerprint
-            , publicKey: data.publickey.trim()
-            }
-          , users: users
-          }
-        })
-    })
-    .then(function(data) {
-      if (data.users.length) {
-        return res.json({
-          success: true
-        })
-      }
-      else {
-        return dbapi.insertUserAdbKey(req.user.email, data.key)
-          .then(function() {
-            return res.json({
-              success: true
-            })
+        .then(function(users: Pick<UserDocument, 'email' | 'adbKeys'>[]) {
+          var own = users.find(function(user) {
+            return user.email === req.user.email
           })
+          if (own) {
+            var stored = (own.adbKeys || []).find(function(adbKey) {
+              return adbKey.fingerprint === key.fingerprint
+            })
+            // Same shape as a new key, so a caller always gets the fingerprint to delete it by
+            apiutil.respond(res, 200, 'Unchanged (adb public key)', {
+              adbPublicKey: {
+                title: stored && stored.title || data.title || key.comment
+              , fingerprint: key.fingerprint
+              }
+            })
+            return null
+          }
+          if (users.length) {
+            // Whose key it is stays private
+            apiutil.respond(res, 409, 'Conflict (adb public key belongs to another user)')
+            return null
+          }
+          return dbapi.insertUserAdbKey(req.user.email, {
+            title: data.title || key.comment
+          , fingerprint: key.fingerprint
+          , publicKey: data.publickey.trim()
+          })
+            .then(function() {
+              adbKeysUpdated(req)
+              apiutil.respond(res, 200, 'Added (adb public key)', {
+                adbPublicKey: {
+                  title: data.title || key.comment
+                , fingerprint: key.fingerprint
+                }
+              })
+            })
+        })
+    })
+    .catch(InvalidAdbKeyError, function(err) {
+      apiutil.respond(res, 400, 'Bad Request (invalid adb public key: ' + err.message + ')')
+    })
+    .catch(function(err) {
+      apiutil.internalError(res, 'Failed to insert new adb key fingerprint: ', err.stack)
+    })
+}
+
+function getAdbPublicKeys(req: ApiRequest, res: Response) {
+  dbapi.loadUserAdbKeys(req.user.email)
+    .then(function(keys) {
+      apiutil.respond(res, 200, 'Adb Public Keys Information', {adbPublicKeys: keys})
+    })
+    .catch(function(err) {
+      apiutil.internalError(res, 'Failed to load adb public keys: ', err.stack)
+    })
+}
+
+function deleteAdbPublicKey(req: ApiRequest, res: Response) {
+  var fingerprint = req.swagger.params.fingerprint.value
+
+  // The update only touches the user's own document, so a key that belongs to somebody else
+  // looks exactly like an unknown one
+  dbapi.deleteUserAdbKey(req.user.email, fingerprint)
+    .then(function(stats) {
+      if (!stats.replaced) {
+        apiutil.respond(res, 404, 'Not Found (adb public key)')
+        return
       }
+      adbKeysUpdated(req, fingerprint)
+      apiutil.respond(res, 200, 'Deleted (adb public key)')
     })
-    .then(function() {
-      req.options.push.send([
-        req.user.group
-      , wireutil.envelope(new wire.AdbKeysUpdatedMessage())
-      ])
-    })
-    .catch(dbapi.DuplicateSecondaryIndexError, function() {
-      // No-op
-      return res.json({
-        success: true
-      })
-    }).catch(function(err) {
-      log.error('Failed to insert new adb key fingerprint: ', err.stack)
-      return res.status(500).json({
-        success: false
-      , message: 'Unable to insert new adb key fingerprint to database'
-      })
+    .catch(function(err) {
+      apiutil.internalError(res, 'Failed to delete adb public key "%s": ', fingerprint, err.stack)
     })
 }
 
@@ -703,6 +885,8 @@ export {
 , remoteDisconnectUserDeviceBySerial
 , getUserAccessTokens
 , addAdbPublicKey
+, getAdbPublicKeys
+, deleteAdbPublicKey
 , addUserDevice as addUserDeviceV2
 , getAccessTokens
 , getAccessToken

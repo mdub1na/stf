@@ -10,7 +10,7 @@ import wireutil from '../../../wire/util.js'
 import grouputil from '../../../util/grouputil.js'
 import lifecycle from '../../../util/lifecycle.js'
 import {AutomationLease} from '../../../util/automation-lease.js'
-import type {AutoGroupMessage, OwnerMessage} from '../../../types/wire.js'
+import type {OwnerMessage} from '../../../types/wire.js'
 import type {
   Channels
 , DeviceIdentity
@@ -49,6 +49,18 @@ export default syrup.serial()
   ) {
     var log = logger.createLogger('device:plugins:group')
     var currentGroup: OwnerMessage | null = null
+    let currentUsage: string | null = null
+    let currentLeaseId: string | null = null
+    let joining: Promise<OwnerMessage> | null = null
+    let leaving: Promise<OwnerMessage> | null = null
+    let stopping = false
+    let manualRotationManaged = false
+    const shutdown = new AbortController()
+    const beforeJoin: Array<(signal: AbortSignal, manual: boolean) => PromiseLike<void>> = []
+    const beforeLeave: Array<(owner: OwnerMessage, signal: AbortSignal) => PromiseLike<void>> = []
+    const isManualUsage = (usage?: string | null) =>
+      (usage ?? 'manual') === 'manual' || usage === 'adb'
+
     var plugin = new events.EventEmitter() as GroupPlugin
     const automationLease = new AutomationLease(() => {
       plugin.leave('automatic_timeout').catch(log.error.bind(log))
@@ -62,46 +74,73 @@ export default syrup.serial()
       return currentGroup
     })
 
-    plugin.join = function(newGroup: OwnerMessage, timeout, usage, identifier, leaseId) {
-      return plugin.get()
+    plugin.isManualOwner = (requester, reservationId) => !!reservationId &&
+      !joining && !leaving && !stopping && currentLeaseId === null && isManualUsage(currentUsage) &&
+      currentGroup?.email === requester && currentGroup.reservationId === reservationId
+
+    plugin.beforeJoin = handler => {
+      beforeJoin.push(handler)
+    }
+
+    plugin.beforeLeave = handler => {
+      beforeLeave.push(handler)
+    }
+
+    plugin.manageManualRotation = () => {
+      manualRotationManaged = true
+    }
+
+    plugin.join = function(
+      newGroup: OwnerMessage, timeout, usage, identifier, leaseId
+    ) {
+      if (joining || leaving || stopping) {
+        return Promise.reject(new grouputil.AlreadyGroupedError())
+      }
+      const operation = plugin.get()
         .then(function() {
           if (currentGroup!.group !== newGroup.group || leaseId) {
             throw new grouputil.AlreadyGroupedError()
           }
-
           return currentGroup!
         })
-        .catch(grouputil.NoGroupError, function() {
-          currentGroup = new wire.OwnerMessage({...newGroup, reservationId: randomUUID()})
-
+        .catch(grouputil.NoGroupError, async function() {
+          if (stopping) {
+            throw new Error('Device worker is stopping')
+          }
+          if (beforeJoin.length) {
+            const manual = !leaseId && isManualUsage(usage)
+            await Promise.each(beforeJoin, prepare => prepare(shutdown.signal, manual))
+            shutdown.signal.throwIfAborted()
+          }
+          const group = new wire.OwnerMessage({...newGroup, reservationId: randomUUID()})
+          const automationLeaseId = usage === 'automation' ? leaseId || null : null
+          if (automationLeaseId) {
+            automationLease.start(group.email, automationLeaseId, timeout ?? options.groupTimeout)
+          }
+          currentGroup = group
+          currentUsage = usage ?? null
+          currentLeaseId = automationLeaseId
           log.important('Now owned by "%s"', currentGroup.email)
           log.info('Subscribing to group channel "%s"', currentGroup.group)
-
-          if (usage === 'automation' && leaseId) {
-            automationLease.start(currentGroup.email, leaseId, timeout || options.groupTimeout)
-          }
-
           channels.register(currentGroup.group, {
-            timeout: leaseId ? Infinity : timeout || options.groupTimeout
+            timeout: automationLeaseId ? Infinity : timeout || options.groupTimeout
           , alias: solo.channel
           })
-
           sub.subscribe(currentGroup.group)
-
-          push.send([
-            wireutil.global
-          , wireutil.envelope(new wire.JoinGroupMessage(
-              options.serial
-            , currentGroup
-            , usage
-            , leaseId
-            ))
-          ])
-
+          // The requested timeout, not the resolved one, so a restore after a reboot falls back to
+          // the provider default just like the original reservation did
+          push.send([wireutil.global, wireutil.envelope(new wire.JoinGroupMessage(
+            options.serial, currentGroup, usage, leaseId, timeout || null
+          ))])
           plugin.emit('join', currentGroup, identifier)
-
           return currentGroup
         })
+      joining = operation
+      return operation.finally(function() {
+        if (joining === operation) {
+          joining = null
+        }
+      })
     }
 
     plugin.keepalive = function() {
@@ -110,33 +149,89 @@ export default syrup.serial()
       }
     }
 
+    function runBeforeLeave(group: OwnerMessage) {
+      const {signal} = shutdown
+      let onAbort!: () => void
+      const stopped = new Promise<void>(resolve => {
+        onAbort = resolve
+      })
+      const listener = events.addAbortListener(signal, onAbort)
+
+      // Shutdown can arrive after a connected leave has already started.
+      return Promise.race<unknown>([
+        Promise.each(beforeLeave, async handler => {
+          if (signal.aborted) {
+            return
+          }
+
+          try {
+            await handler(group, signal)
+          }
+          catch (error) {
+            if (!signal.aborted) {
+              log.warn('Device cleanup before release failed: %s', error)
+            }
+          }
+        })
+      , stopped
+      ]).finally(() => listener[Symbol.dispose]())
+    }
+
     plugin.leave = function(reason, reservationId) {
-      return plugin.get()
+      const managedUngroup = () => reason === 'ungroup_request' && currentLeaseId !== null
+      if (managedUngroup()) {
+        return Promise.reject(new grouputil.RequirementMismatchError('leaseId'))
+      }
+      if (leaving) {
+        if (reservationId && currentGroup?.reservationId !== reservationId) {
+          return Promise.reject(new grouputil.RequirementMismatchError('reservationId'))
+        }
+        return leaving
+      }
+      const operation = Promise.resolve(joining).reflect().then(() => plugin.get())
         .then(function(group) {
-          if (reservationId && currentGroup?.reservationId !== reservationId) {
+          if (managedUngroup()) {
+            throw new grouputil.RequirementMismatchError('leaseId')
+          }
+          if (reservationId && group.reservationId !== reservationId) {
             throw new grouputil.RequirementMismatchError('reservationId')
           }
+          if (reason === 'device_absent' || shutdown.signal.aborted || !beforeLeave.length) {
+            return group
+          }
+
+          return runBeforeLeave(group).return(group)
+        })
+        .then(function(group) {
+          const thawRotation = !manualRotationManaged || !isManualUsage(currentUsage)
           log.important('No longer owned by "%s" (reason: %s)', group.email, reason)
           log.info('Unsubscribing from group channel "%s"', group.group)
-
           channels.unregister(group.group)
           sub.unsubscribe(group.group)
-
-          push.send([
-            wireutil.global
-          , wireutil.envelope(new wire.LeaveGroupMessage(
-              options.serial
-            , group
-            , reason
-            ))
-          ])
-
+          push.send([wireutil.global, wireutil.envelope(new wire.LeaveGroupMessage(
+            options.serial, group, reason, reason === 'device_absent' ? null : currentLeaseId
+          ))])
           automationLease.clear()
+          currentUsage = null
+          currentLeaseId = null
           currentGroup = null
+          if (options.screenReset) {
+            service.pressKey('home')
+            if (thawRotation) {
+              service.thawRotation()
+            }
+          }
+          service.releaseWakeLock()
           plugin.emit('leave', group)
-
           return group
         })
+      const release = operation.finally(function() {
+        if (leaving === release) {
+          leaving = null
+        }
+      })
+      leaving = release
+      return release
     }
 
     plugin.on('join', function() {
@@ -144,18 +239,10 @@ export default syrup.serial()
       service.acquireWakeLock()
     })
 
-    plugin.on('leave', function() {
-      if (options.screenReset) {
-        service.pressKey('home')
-        service.thawRotation()
-      }
-      service.releaseWakeLock()
-    })
-
     router
       .on(wire.GroupMessage, function(channel, message) {
         var reply = wireutil.reply(options.serial)
-        grouputil.match(
+        return grouputil.match(
           ident as unknown as Record<string, string | undefined>
         , message.requirements
         )
@@ -182,14 +269,17 @@ export default syrup.serial()
             , reply.fail(err.message)
             ])
           })
+          .catch(function() {
+            push.send([channel, reply.fail('Device preparation failed')])
+          })
       })
       .on(wire.AutomationLeaseMessage, function(channel, message) {
         const reply = wireutil.reply(options.serial)
-        Promise.try(function() {
-          if (message.serial !== options.serial) {
+        return Promise.try(function() {
+          if (message.serial !== options.serial || currentLeaseId !== message.leaseId ||
+              currentGroup?.email !== message.owner.email) {
             throw new Error('Stale automation lease')
           }
-          automationLease.assertCurrent(message.owner.email, message.leaseId)
           if (message.action === 'renew') {
             return {expiresAt: automationLease.renew(
               message.owner.email, message.leaseId, message.timeout || 0
@@ -197,7 +287,7 @@ export default syrup.serial()
           }
           if (message.action === 'release') {
             automationLease.clear()
-            return plugin.leave('automation_release').then(() => null)
+            return plugin.leave('automation_release', currentGroup.reservationId).then(() => null)
           }
           throw new Error('Invalid automation lease action')
         }).then(function(body) {
@@ -207,22 +297,26 @@ export default syrup.serial()
         })
       })
       .on(wire.AutoGroupMessage, function(channel, message) {
+        // A restore after a reboot carries the usage and timeout of the reservation it replays
         return plugin.join(
           message.owner
-        , (message as AutoGroupMessage & {timeout?: number}).timeout
-        , null
+        , message.timeout || null
+        , message.usage || null
         , message.identifier
         )
           .then(function() {
             plugin.emit('autojoin', message.identifier, true)
           })
-          .catch(grouputil.AlreadyGroupedError, function() {
+          .catch(function(error) {
+            if (!(error instanceof grouputil.AlreadyGroupedError)) {
+              log.warn('Device preparation for autojoin failed: %s', error)
+            }
             plugin.emit('autojoin', message.identifier, false)
           })
       })
       .on(wire.UngroupMessage, function(channel, message) {
         var reply = wireutil.reply(options.serial)
-        grouputil.match(
+        return grouputil.match(
           ident as unknown as Record<string, string | undefined>
         , message.requirements
         )
@@ -241,16 +335,32 @@ export default syrup.serial()
             , reply.fail(err.message)
             ])
           })
+          .catch(function(error) {
+            log.warn('Device cleanup failed: %s', error)
+            push.send([channel, reply.fail('Device cleanup failed')])
+          })
       })
 
     channels.on('timeout', function(channel) {
-      if (currentGroup && channel === currentGroup.group) {
-        plugin.leave('automatic_timeout')
+      const owner = currentGroup
+      if (owner && channel === owner.group) {
+        plugin.leave('automatic_timeout', owner.reservationId).catch(error => {
+          log.error('Device release after timeout failed: %s', error)
+          // The timeout already unregistered this channel. Retry if releasing
+          // the reservation failed before its owner was cleared.
+          if (currentGroup === owner && !stopping) {
+            channels.register(channel, {timeout: 5000, alias: solo.channel})
+          }
+        })
       }
     })
 
     lifecycle.observe(function() {
+      stopping = true
+      shutdown.abort(new Error('Device worker is stopping'))
       return plugin.leave('device_absent')
+        // A concurrent leave from a stale reservation may finish without releasing the owner.
+        .catch(grouputil.RequirementMismatchError, () => plugin.leave('device_absent'))
         .catch(grouputil.NoGroupError, function() {
           return true
         })

@@ -61,6 +61,7 @@ export interface DevicePluginOptions {
   screenGrabber: string
   phoneRetries?: number
   phoneRetryDelay?: number
+  simRefreshInterval?: number
 }
 
 export interface StfServiceResource {
@@ -135,6 +136,16 @@ export interface DeviceDisplay extends EventEmitter3.EventEmitter<DisplayEvents>
 
 export type PhoneProperties = Record<string, string>
 
+// Phone properties carrying a way to read them again, so that a SIM card
+// swap on a connected device can be noticed. The method is non-enumerable
+// and invisible to copies of the properties. It resolves to null when the
+// read was inconclusive (a SIM card seems present but its identifiers could
+// not be read), so that callers can skip the poll instead of mistaking it
+// for a removal.
+export type RefreshablePhoneProperties = PhoneProperties & {
+  refresh(): Bluebird<PhoneProperties | null>
+}
+
 export type DeviceIdentity = Identity & {
   display: DisplayProperties
   phone: PhoneProperties
@@ -174,6 +185,9 @@ export interface ServicePlugin extends EventEmitter<ServiceEvents> {
   getDisplay(id: number): Bluebird<DisplayProperties>
   wake(): void
   rotate(rotation: number): void
+  setRotationHandler(
+    handler: (rotation: number, requester?: string | null, reservationId?: string | null) => void
+  ): void
   freezeRotation(rotation: number): void
   thawRotation(): void
   version(): Bluebird<string | null>
@@ -215,6 +229,10 @@ export interface GroupEvents {
 
 export interface GroupPlugin extends EventEmitter<GroupEvents> {
   get(): Bluebird<OwnerMessage>
+  isManualOwner(requester: string, reservationId: string): boolean
+  beforeJoin(handler: (signal: AbortSignal, manual: boolean) => PromiseLike<void>): void
+  beforeLeave(handler: (owner: OwnerMessage, signal: AbortSignal) => PromiseLike<void>): void
+  manageManualRotation(): void
   join(
     newGroup: OwnerMessage
   , timeout?: number | null

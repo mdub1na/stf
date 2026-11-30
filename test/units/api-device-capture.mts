@@ -12,7 +12,9 @@ import {importFresh, mockModule} from '../helpers/module-mock.mts'
 const unlockDevice = sinon.spy()
 const lockedSerial = sinon.spy()
 let deviceOverrides: Partial<DeviceDocument> = {}
-const restoreDb = mockModule(new URL('../../lib/db/api.js', import.meta.url), {default: {}})
+const restoreDb = mockModule(new URL('../../lib/db/api.js', import.meta.url), {
+  default: {hasDeviceAutomationRelease: () => Promise.resolve(false)}
+})
 const restoreAdb = mockModule(new URL('../../lib/util/adbutil.js', import.meta.url), {
   default: () => ({})
 })
@@ -49,16 +51,19 @@ function fixture(leaseId: string | null = 'new-lease', overrides: Partial<Device
     , swagger: {params: {serial: {value: 'device'}}}
     , user: {email: 'runner@example.test', name: 'Runner', group: 'runner-group'
       , privilege: 'user', groups: {subscribed: ['visible-group']}}
-    , options: {channelRouter, push}}
+    , options: {channelRouter, push, automationLeaseAccounts: ['runner@example.test']}}
   let body: any = null
   let status = 200
-  const response = {status(code: number) {
-    status = code
-    return response
-  }, json(value: unknown) {
-    body = JSON.parse(JSON.stringify(value))
-    return response
-  }}
+  const response = Object.assign(new EventEmitter(), {
+    status(code: number) {
+      status = code
+      return this
+    }
+  , json(value: unknown) {
+      body = JSON.parse(JSON.stringify(value))
+      return this
+    }
+  })
   function joined(id: string | null, reservationId: string, usage: string | null = 'automation'
   , group = req.user.group) {
     channelRouter.emit(wireutil.global, Buffer.from(wireutil.global), wireutil.envelope(

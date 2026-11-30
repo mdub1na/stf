@@ -60,7 +60,6 @@ const DeviceTile = memo(function DeviceTile({device, actions, adbActive}: {
         {device.enhancedModel}
       </Text>
       <TileMeta device={device} adbActive={adbActive} />
-      <IosHealthBadge device={device} />
     </>
   )
 
@@ -72,11 +71,14 @@ const DeviceTile = memo(function DeviceTile({device, actions, adbActive}: {
 
   const tile = (
     <li className={tileClasses} title={device.provider?.name}>
-      {(device.usable || device.state === 'automation') ?
-        <a href={controlHref(device)} className={classes.tileLink} onClick={open}>
-          {content}
-        </a> :
-        <div className={classes.tileLink}>{content}</div>}
+      <div className={classes.tileBody}>
+        {(device.usable || device.state === 'automation') ?
+          <a href={controlHref(device)} className={classes.tileLink} onClick={open}>
+            {content}
+          </a> :
+          <div className={classes.tileLink}>{content}</div>}
+        <IosHealthBadge device={device} />
+      </div>
       <div className={classes.tileFooter}>
         <StatusButton device={device} actions={actions} adbActive={adbActive} />
         {device.owner && (

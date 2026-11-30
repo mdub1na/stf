@@ -13,7 +13,9 @@
 /rethinkdb_data/
 /temp/
 /tmp/
+# Track the root and ADB tunnel lockfiles.
 package-lock.json
+!/package-lock.json
 !tools/adb-tunnel/package-lock.json
 yarn.lock
 /test-results/
@@ -21,3 +23,4 @@ yarn.lock
 /lib/types/wire.d.ts
 /lib/types/stfservice-wire.d.ts
 /res/common/lang/translations/
+__pycache__/

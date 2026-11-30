@@ -14,6 +14,6 @@ describe('OAuth sign-in page', () => {
     expect(link?.textContent).toContain('Sign in with GitLab')
     expect(page.querySelector('input')).toBeNull()
     expect(page.querySelector('form')).toBeNull()
-    expect(page.querySelector('img')?.getAttribute('src')).toBe('/static/logo/exports/STF-512.png')
+    expect(page.querySelector('img')?.getAttribute('src')).toBe('/static/logo/exports/devicefarmer-88.png')
   })
 })

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {mkdtemp, rm, writeFile} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import path from 'node:path'
 import yargs from 'yargs'
 import {builder, command, describe as description} from '../../lib/cli/coordinator/index.js'
+import {validateOptions} from '../../lib/units/coordinator/config.js'
 
 const required = [
   '--stf-api-url', 'http://stf.example.test/api/v1'
@@ -33,30 +38,51 @@ describe('coordinator CLI', () => {
     assert.equal(argv.upstreamTimeoutSeconds, 30)
     assert.equal(argv.stfTokenFile, '/secrets/stf-token')
     assert.equal(argv.apiTokenFile, '/secrets/api-token')
+    assert.equal(argv.appiumGridUrl, 'http://grid.example.test')
+  })
+
+  it('validates the configured Appium Grid URL and Android ADB pools', async() => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'stf-coordinator-options-'))
+    try {
+      const pools = [{provider: 'android', host: 'adb', port: 5037, systemPorts: [8200]}]
+      const {projectTokensFile, ...argv} = parse(required)
+      assert.equal(projectTokensFile, undefined)
+      const config = {...argv, stateFile: path.join(directory, 'state.json')
+        , adbPoolsFile: path.join(directory, 'pools.json')}
+      await writeFile(config.adbPoolsFile, JSON.stringify(pools))
+      assert.deepEqual(await validateOptions(config), pools)
+      await assert.rejects(validateOptions({...config, appiumGridUrl: ''}), /Invalid URL/)
+    }
+    finally {
+      await rm(directory, {recursive: true, force: true})
+    }
   })
 
   it('reads namespaced environment settings and lets explicit flags override them', () => {
-    const key = 'STF_COORDINATOR_MAX_PARALLEL'
-    const previous = process.env[key]
-    process.env[key] = '3'
-    try {
-      assert.equal(parse(required).maxParallel, 3)
-      assert.equal(parse([...required, '--max-parallel', '2']).maxParallel, 2)
-    }
-    finally {
-      if (typeof previous === 'undefined') {
-        delete process.env[key]
-      }
-      else {
-        process.env[key] = previous
-      }
-    }
+    // yargs-parser captures the environment when it loads.
+    const cli = new URL('../../lib/cli/coordinator/index.js', import.meta.url).href
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', `
+      import yargs from 'yargs'
+      import {builder} from ${JSON.stringify(cli)}
+      const required = ${JSON.stringify(required)}
+      const parse = args => builder(yargs(args).exitProcess(false)).parseSync()
+      const fromEnv = parse(required).maxParallel
+      const fromFlag = parse([...required, '--max-parallel', '2']).maxParallel
+      console.log(JSON.stringify([fromEnv, fromFlag]))
+    `], {
+      cwd: new URL('../..', import.meta.url), encoding: 'utf8', timeout: 5000
+    , env: {...process.env, STF_COORDINATOR_MAX_PARALLEL: '3'}
+    })
+    assert.deepEqual(JSON.parse(output), [3, 2])
   })
 
   it('rejects missing durable configuration and accidental plaintext token flags', () => {
     const withoutState = required.filter(value =>
       !['--state-file', '/state/coordinator.json'].includes(value))
     assert.throws(() => parse(withoutState), /state-file/)
+    const withoutGrid = required.filter(value =>
+      !['--appium-grid-url', 'http://grid.example.test'].includes(value))
+    assert.throws(() => parse(withoutGrid), /appium-grid-url/)
     for (const flag of ['--api-token', '--stf-token']) {
       assert.throws(() => parse([...required, flag, 'not-supported']), /Unknown argument/)
     }
@@ -76,6 +102,7 @@ describe('coordinator CLI', () => {
     return Promise.resolve(output).then(help => {
       assert.match(help, /--state-file/)
       assert.match(help, /--api-token-file/)
+      assert.match(help, /--appium-grid-url/)
       assert.match(help, /STF_COORDINATOR_/)
       assert.match(help, /exactly one coordinator/)
     })

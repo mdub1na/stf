@@ -25,8 +25,9 @@ import ip from './middleware/remote-ip.js'
 import auth from './middleware/auth.js'
 import {createDevicePacketGuard} from './ios-access.js'
 import type {AuthorizedInput} from './ios-access.js'
-import {DevicePacketAccess, isDeviceCommand} from './device-access.js'
+import {DevicePacketAccess, isDeviceCommand, requiresOwner} from './device-access.js'
 import {readIosProperties} from '../../util/ios-device-status.js'
+import {isFoldablePostureMode} from '../../util/displayutil.js'
 import jwtutil from '../../util/jwtutil.js'
 
 import apiutil from '../../util/apiutil.js'
@@ -119,13 +120,14 @@ interface WebsocketClientEvents {
   'input.touchUp': ChannelEvent<TouchUpMessageFields>
   'input.touchCommit': ChannelEvent<TouchCommitMessageFields>
   'input.touchReset': ChannelEvent<TouchCommitMessageFields>
-  'input.gestureStart': ChannelEvent<TouchCommitMessageFields>
+  'input.gestureStart': ChannelEvent<TouchCommitMessageFields & {displayRevision?: string}>
   'input.gestureStop': ChannelEvent<TouchCommitMessageFields>
   'input.keyDown': ChannelEvent<KeyEventData>
   'input.keyUp': ChannelEvent<KeyEventData>
   'input.keyPress': ChannelEvent<KeyEventData>
   'input.type': ChannelEvent<TypeMessageFields>
   'display.rotate': ChannelEvent<RotateMessageFields>
+  'display.foldablePosture': TransactionDataEvent<{mode: unknown, revision: unknown}>
   'clipboard.paste': TransactionDataEvent<PasteMessageFields>
   'clipboard.copy': TransactionEvent
   'device.identify': TransactionEvent
@@ -238,6 +240,25 @@ export default function(options: WebsocketOptions) {
 
   io.use(auth)
 
+  // Every socket reads a device's row when it becomes ready, to learn whether it is kept for its
+  // previous user. A provider restart makes all of its devices ready at once, so share the read
+  // between sockets instead of issuing one per socket and device.
+  var claimReads = new Map<string, ReturnType<typeof dbapi.loadDeviceBySerial>>()
+  function readClaim(serial: string) {
+    var pending = claimReads.get(serial)
+    if (!pending) {
+      pending = dbapi.loadDeviceBySerial(serial)
+      claimReads.set(serial, pending)
+      var forget = function() {
+        if (claimReads.get(serial) === pending) {
+          claimReads.delete(serial)
+        }
+      }
+      pending.then(forget, forget)
+    }
+    return pending
+  }
+
   io.on('connection', function(socket) {
     var req = socket.request as WebsocketRequest
     var user = req.user
@@ -246,6 +267,7 @@ export default function(options: WebsocketOptions) {
 
     const cleanupFences = new Map<string, {channel: string, identity: AuthorizedInput}>()
     const authorizedInput = new WeakMap<object, AuthorizedInput>()
+    const authorizedRotations = new WeakMap<object, string>()
     const inputIdentity = (data: object): AuthorizedInput =>
       authorizedInput.get(data) || {gestureId: null, reservationId: null}
     const fenceKey = (channel: string, identity: AuthorizedInput) =>
@@ -279,13 +301,20 @@ export default function(options: WebsocketOptions) {
       socket.emit('tx.cancel', channel, failure)
     }, {
       matches: isDeviceCommand
+    , requiresOwner
     , allows: (channel, groups, load) => deviceAccess.allows(channel, groups, load)
     , source: channel => deviceAccess.source(channel)
     , snapshot: device => deviceAccess.snapshot(device)
     , session: channel => deviceAccess.session(channel)
     , checkpoint: () => deviceAccess.checkpoint()
     , current: (channel, checkpoint) => deviceAccess.current(channel, checkpoint)
-    }, {resetGesture, onAuthorizedInput(packet, identity) {
+    , awaitingJoin: (channel, email, groups) =>
+        deviceAccess.awaitingJoin(channel, email, groups)
+    }, {resetGesture, onAuthorizedRotation(data, reservationId) {
+      if (data && typeof data === 'object' && reservationId) {
+        authorizedRotations.set(data, reservationId)
+      }
+    }, onAuthorizedInput(packet, identity) {
       const data = packet[2]
       if (data && typeof data === 'object') {
         authorizedInput.set(data, identity)
@@ -306,6 +335,32 @@ export default function(options: WebsocketOptions) {
 
     user.ip = socket.handshake.query.uip as string | undefined || req.ip
     socket.emit('socket.ip', user.ip)
+
+    // Claim reads still in flight, by serial. A join or leave seen meanwhile is newer than the
+    // row being read, so it drops the entry and the read's result is discarded.
+    var claimTokens = new Map<string, object>()
+    function sendClaim(serial: string) {
+      var token = {}
+      claimTokens.set(serial, token)
+      readClaim(serial)
+        .then(function(device) {
+          if (device && claimTokens.get(serial) === token) {
+            // Sent even when there is no claim, so that one this viewer saw earlier is cleared
+            socket.emit('device.change', {
+              important: true
+            , data: {serial, ...datautil.claimFor(device, user)}
+            })
+          }
+        })
+        .catch(function(err) {
+          log.warn('Unable to read the claim on device "%s"', serial, err.message)
+        })
+        .finally(function() {
+          if (claimTokens.get(serial) === token) {
+            claimTokens.delete(serial)
+          }
+        })
+    }
 
     function joinChannel(channel: string) {
       if (channel && channel !== wireutil.global && !channels.has(channel)) {
@@ -430,7 +485,7 @@ export default function(options: WebsocketOptions) {
       })
       .on(wire.DeviceIntroductionMessage, function(channel, message) {
         deviceAccess.update(message.serial, {present: true, ready: false, owner: null
-          , usage: null, group: message.group!})
+          , usage: null, automationLeaseId: null, group: message.group!})
         if (user.groups.subscribed.indexOf(message.group!.id) > -1) {
           socket.emit('device.add', {
             important: true
@@ -463,6 +518,9 @@ export default function(options: WebsocketOptions) {
           , reverseForwards: [] // @todo Get rid of need to reset this here.
           }
         })
+        // A device coming back from a reboot may be kept for its previous user. The wire message
+        // does not say, so read the row, or every other viewer would see it as free to take.
+        sendClaim(message.serial)
       })
       .on(wire.DevicePresentMessage, function(channel, message) {
         deviceAccess.update(message.serial, {present: true})
@@ -487,7 +545,8 @@ export default function(options: WebsocketOptions) {
         })
       })
       .on(wire.JoinGroupMessage, function(channel, message) {
-        deviceAccess.joined(message.serial, message.usage, message.owner)
+        claimTokens.delete(message.serial)
+        deviceAccess.joined(message.serial, message.usage, message.owner, message.leaseId)
         socket.emit('device.change', {
           important: true
         , data: datautil.applyOwner({
@@ -496,6 +555,8 @@ export default function(options: WebsocketOptions) {
             , likelyLeaveReason: 'owner_change'
             , usage: message.usage
             , automationLeaseId: message.leaseId || null
+              // Any join ends a claim, in the same write that records the owner
+            , ...datautil.claimFor({}, user)
             }
           , user
           )
@@ -508,7 +569,10 @@ export default function(options: WebsocketOptions) {
         })
       })
       .on(wire.LeaveGroupMessage, function(channel, message) {
-        deviceAccess.released(message.serial)
+        if (!deviceAccess.released(message.serial, message.owner)) {
+          return
+        }
+        claimTokens.delete(message.serial)
         socket.emit('device.change', {
           important: true
         , data: datautil.applyOwner({
@@ -521,6 +585,10 @@ export default function(options: WebsocketOptions) {
           , user
           )
         })
+        // A device leaving because it went away may be kept for this owner while it reboots
+        if (message.reason === 'device_absent') {
+          sendClaim(message.serial)
+        }
       })
       .on(wire.DeviceStatusMessage, function(channel, message: LabelledStatusMessage) {
         deviceAccess.invalidate(message.serial)
@@ -547,6 +615,8 @@ export default function(options: WebsocketOptions) {
         socket.emit('tx.progress', channel.toString(), message)
       })
       .on(wire.TransactionDoneMessage, function(channel, message) {
+        deviceAccess.inviteReplied(channel.toString(), message.source, user.email
+        , message.success, message.body)
         socket.emit('tx.done', channel.toString(), message)
       })
       .on(wire.DeviceLogcatEntryMessage, function(channel, message) {
@@ -780,8 +850,17 @@ export default function(options: WebsocketOptions) {
         })
         .on('user.keys.adb.remove', function(data) {
           return dbapi.deleteUserAdbKey(user.email, data.fingerprint)
-            .then(function() {
+            .then(function(stats) {
               socket.emit('user.keys.adb.removed', data)
+              if (stats.replaced) {
+                // So the user's devices stop accepting the key for new connections
+                push.send([
+                  user.group
+                , wireutil.envelope(new wire.AdbKeysUpdatedMessage({
+                    removedFingerprint: data.fingerprint
+                  }))
+                ])
+              }
             })
         })
         // Touch events
@@ -833,9 +912,17 @@ export default function(options: WebsocketOptions) {
         })
         .on('input.gestureStart', function(channel, data) {
           const identity = inputIdentity(data)
+          const supplied = data.displayRevision
+          let displayRevision: string | null = null
+          if (typeof supplied !== 'undefined') {
+            displayRevision = typeof supplied === 'string' && /^[a-z0-9-]{1,64}$/i.test(supplied) ?
+              supplied : 'invalid'
+          }
           push.send([
             channel
-          , wireutil.envelope(new wire.GestureStartMessage({seq: data.seq, ...identity}))
+          , wireutil.envelope(new wire.GestureStartMessage({
+              seq: data.seq, ...identity, displayRevision
+            }))
           ])
         })
         .on('input.gestureStop', function(channel, data) {
@@ -860,11 +947,29 @@ export default function(options: WebsocketOptions) {
           ])
         })
         .on('display.rotate', function(channel, data) {
+          const reservationId = authorizedRotations.get(data)
           push.send([
             channel
-          , wireutil.envelope(new wire.RotateMessage(
-              data.rotation
-            ))
+          , wireutil.envelope(new wire.RotateMessage({rotation: data.rotation
+            , ...(reservationId ? {requester: user.email, reservationId} : {})}))
+          ])
+        })
+        .on('display.foldablePosture', function(channel, responseChannel, data) {
+          if (!data || !isFoldablePostureMode(data.mode) ||
+            typeof data.revision !== 'string' ||
+            !/^[a-z0-9-]{1,64}$/i.test(data.revision) || channel.startsWith('ios:')) {
+            socket.emit('tx.cancel', responseChannel, {
+              success: false
+            , data: 'Invalid Foldable posture request'
+            })
+            return
+          }
+          joinChannel(responseChannel)
+          push.send([
+            channel
+          , wireutil.transaction(responseChannel, new wire.FoldablePostureMessage({
+              mode: data.mode, revision: data.revision, requester: user.email
+            }))
           ])
         })
         // Transactions
@@ -889,6 +994,7 @@ export default function(options: WebsocketOptions) {
           ])
         })
         .on('device.identify', function(channel, responseChannel) {
+          joinChannel(responseChannel)
           push.send([
             channel
           , wireutil.transaction(
@@ -1039,6 +1145,7 @@ export default function(options: WebsocketOptions) {
         })
         .on('group.invite', function(channel, responseChannel, data) {
           joinChannel(responseChannel)
+          deviceAccess.invited(responseChannel, channel)
           push.send([
             channel
           , wireutil.transaction(
@@ -1068,6 +1175,7 @@ export default function(options: WebsocketOptions) {
           ])
         })
         .on('tx.cleanup', function(channel) {
+          deviceAccess.forgetInvite(channel)
           leaveChannel(channel)
         })
         .on('tx.punch', function(channel) {

@@ -9,7 +9,6 @@ const OUTPUT_DIR = path.resolve(__dirname, '../res/common/browser-icons')
 interface IconSource {
   filename: string
   url: string
-  transform?: (raw: string) => string
 }
 
 const SOURCES: IconSource[] = [
@@ -46,15 +45,10 @@ const SOURCES: IconSource[] = [
   , url: 'https://commons.wikimedia.org/wiki/Special:FilePath/Samsung_Internet_logo.svg'
   }
 , {
+    // Apache-2.0, unlike the press kit's CC BY-NC-ND 4.0 copy of the same logo. Pinned to a
+    // commit so a regenerated file only changes when this line does.
     filename: 'duckduckgo.svg'
-  , url: 'https://upload.wikimedia.org/wikipedia/en/1/15/DuckDuckGo_logo_post-2023.svg'
-  , transform: (svg: string) => {
-      // Remove wordmark text path below the icon and constrain viewBox to the circular Dax icon
-      const withoutWordmark = svg.replace(/<path fill="#333" d="[^"]+"><\/path>/, '')
-      return withoutWordmark
-        .replace('viewBox="0 0 184 148"', 'viewBox="38.385 0 107.122 107.122"')
-        .replace(/height="[^"]+" width="[^"]+"/, 'width="100%" height="100%"')
-    }
+  , url: 'https://raw.githubusercontent.com/duckduckgo/Android/03d2add8e2b507bd964f73c852b635f64f198ab2/.idea/icon.svg'
   }
 , {
     filename: 'yandex.svg'
@@ -66,7 +60,7 @@ async function fetchIcon(source: IconSource) {
   process.stdout.write(`Fetching ${source.filename} from ${source.url}... `)
   const response = await fetch(source.url, {
     headers: {
-      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
+      'User-Agent': 'stf-fetch-browser-icons (+https://github.com/DeviceFarmer/stf)'
     }
   , redirect: 'follow'
   })
@@ -75,13 +69,10 @@ async function fetchIcon(source: IconSource) {
     throw new Error(`Failed to fetch ${source.url}: HTTP ${response.status} ${response.statusText}`)
   }
 
-  let text = await response.text()
+  const text = await response.text()
+
   if (!text.includes('<svg')) {
     throw new Error(`Invalid response for ${source.filename}: does not contain <svg tag`)
-  }
-
-  if (source.transform) {
-    text = source.transform(text)
   }
 
   if (!text.includes('viewBox=')) {

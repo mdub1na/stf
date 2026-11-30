@@ -25,7 +25,7 @@ export const StatusButton = memo(function StatusButton({device, actions, adbActi
   const stopAutomation = canStopAutomation(device)
   const stopAdb = canStopAdbTunnel(device, adbActive)
   const actionable = Boolean(stopAdb || device.usable || device.state === 'automation') ||
-    (actions.adminMode && device.state === 'busy')
+    (actions.adminMode && device.state === 'busy' && Boolean(device.owner))
   const defaultLabel = stopAutomation ? t('Stop Automation') : statusNameAction(device.state)
 
   return (

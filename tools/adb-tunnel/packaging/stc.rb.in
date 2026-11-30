@@ -6,6 +6,7 @@ class Stc < Formula
   sha256 __SHA256__
   license "Apache-2.0"
 
+  depends_on :macos
   depends_on "node@24"
 
   def install

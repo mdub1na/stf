@@ -77,6 +77,7 @@ test('formula derives its checksum and version from the actual artifact', async(
   assert.match(formula, /^class Stc < Formula/m)
   assert.ok(formula.includes(JSON.stringify(pathToFileURL(artifact).href)))
   assert.ok(formula.includes(`sha256 "${sha256(await readFile(artifact))}"`))
+  assert.match(formula, /depends_on :macos/)
   assert.match(formula, /depends_on "node@24"/)
   assert.doesNotMatch(formula, /system "npm"|link_overwrite/)
   execFileSync('ruby', ['-c', join(directory, 'Formula/stc.rb')], {stdio: 'pipe'})

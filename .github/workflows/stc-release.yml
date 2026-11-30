@@ -178,7 +178,7 @@ jobs:
           and Android Studio's SDK are supplied separately; no phone agents are installed.
           The attached Homebrew formula must be published to an approved dedicated tap.
           NOTES
-          gh release create "$RELEASE_TAG" --verify-tag \
+          gh release create "$RELEASE_TAG" --verify-tag --latest=false \
             --title "STF CLI $RELEASE_VERSION" --notes-file release-notes.txt \
             "stc-$RELEASE_VERSION.tar.gz" "stc-$RELEASE_VERSION.tar.gz.sha256" \
             "stc-$RELEASE_VERSION.manifest.json" Formula/stc.rb source-commit.txt

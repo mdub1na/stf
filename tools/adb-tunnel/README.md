@@ -2,7 +2,7 @@
 
 `stc` is the command-line client for Smartphone Test Farm. On macOS,
 `stc auth login` verifies a personal access token and saves the login in Keychain.
-The `stc adb connect` prototype forwards one occupied Android device to the local
+The `stc adb connect` command forwards an Android device available to the account to the local
 ADB server used by Android Studio over HTTPS and WebSocket. The STF screen
 connection runs separately.
 
@@ -27,9 +27,14 @@ Install only the standalone prototype's dependency:
 npm --prefix tools/adb-tunnel ci --omit=optional --ignore-scripts --no-audit --no-fund
 ```
 
-The Homebrew formula `stc` installs the `stc` command alongside the farm server's
-`stf` command. For release archives, formula generation and a local tap, see the
-[packaging guide](packaging/README.md). A public tap and release are pending.
+Install `stc` on macOS from the [Homebrew tap](https://github.com/mdub1na/homebrew-stc).
+
+```sh
+brew install mdub1na/stc/stc
+```
+
+The formula includes the Node runtime as a dependency. For release archives,
+formula generation and local packaging tests, see the [packaging guide](packaging/README.md).
 
 From a development checkout, run `npm run stc -- --help` or
 `node tools/adb-tunnel/stc.mts --help`.

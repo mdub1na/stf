@@ -1,5 +1,6 @@
 import {parseArgs} from 'node:util'
 import {Keychain} from './keychain.mts'
+import {formatHelp, terminalStyle, type TerminalOutput} from './terminal.mts'
 import {readToken} from './token-input.mts'
 
 const usage = `Usage: stc auth <command>
@@ -22,6 +23,7 @@ interface AuthDependencies {
   promptToken: () => Promise<string>
   request: typeof fetch
   print: (message: string) => void
+  stdout?: TerminalOutput
 }
 
 function farmOrigin(value: string): string {
@@ -99,11 +101,12 @@ async function account(server: string, token: string, request: typeof fetch): Pr
 
 export async function auth(argv: string[], dependencies?: AuthDependencies): Promise<void> {
   const [command, ...args] = argv
+  const style = terminalStyle(dependencies ? dependencies.stdout : process.stdout)
   const print = dependencies?.print ?? (message => {
     process.stdout.write(message)
   })
   if (!command || (argv.length === 1 && helpFlags.has(command))) {
-    print(usage)
+    print(formatHelp(usage, style))
     return
   }
   if (command !== 'login' && command !== 'status' && command !== 'logout') {
@@ -120,8 +123,8 @@ export async function auth(argv: string[], dependencies?: AuthDependencies): Pro
     throw new Error(`Invalid arguments. Run stc auth ${command} --help for usage.`)
   }
   if (options.help) {
-    print(command === 'login' ? 'Usage: stc auth login --server https://stf.example.com\n' :
-      `Usage: stc auth ${command}\n`)
+    print(formatHelp(command === 'login' ? 'Usage: stc auth login --server https://stf.example.com\n' :
+      `Usage: stc auth ${command}\n`, style))
     return
   }
   if (command === 'login' && typeof options.server !== 'string') {
@@ -140,7 +143,7 @@ export async function auth(argv: string[], dependencies?: AuthDependencies): Pro
     }
     const email = await account(server, token, request)
     await keychain.write(JSON.stringify({server, email, token}))
-    print(`Logged in to ${server} as ${email}.\n`)
+    print(`${style('green', 'Logged in')} to ${style('cyan', server)} as ${email}.\n`)
   }
   else if (command === 'status') {
     const {server, email, token} = await readLogin(keychain)
@@ -148,10 +151,10 @@ export async function auth(argv: string[], dependencies?: AuthDependencies): Pro
     if (currentEmail !== email) {
       throw new Error('The STF account changed. Run stc auth login again.')
     }
-    print(`Logged in to ${server} as ${email}.\n`)
+    print(`${style('green', 'Logged in')} to ${style('cyan', server)} as ${email}.\n`)
   }
   else {
     await keychain.remove()
-    print('Removed the local STF login from Keychain.\n')
+    print(`${style('green', 'Removed the local STF login from Keychain.')}\n`)
   }
 }

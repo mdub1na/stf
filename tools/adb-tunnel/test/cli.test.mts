@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {after, before, describe, it} from 'node:test'
 import {fileURLToPath} from 'node:url'
-import {promisify} from 'node:util'
+import {promisify, stripVTControlCharacters} from 'node:util'
 import {main} from '../cli.mts'
 import type {ConnectTunnelOptions, listAdbDevices as listDevices} from '../client.mts'
 
@@ -172,6 +172,48 @@ describe('STF CLI command namespace and standalone package', () => {
     }), /No STF login is saved.*stc auth login/)
   })
 
+  it('aligns terminal columns by display width and styles the status after padding', async t => {
+    const noColor = process.env.NO_COLOR
+    delete process.env.NO_COLOR
+    t.after(() => {
+      if (noColor === undefined) delete process.env.NO_COLOR
+      else process.env.NO_COLOR = noColor
+    })
+    const print = t.mock.fn<(message: string) => void>()
+    const dependencies = {
+      print,
+      stdout: {isTTY: true, hasColors: () => true},
+      async readLogin() {
+        return {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
+      },
+      async listAdbDevices(): Promise<Awaited<ReturnType<typeof listDevices>>> {
+        return [
+          {serial: 'ANDROID-123', name: 'Galaxy A55 5G', state: 'available'},
+          {serial: 'TAB', name: '手机 📱', state: 'reserved'},
+          {serial: 'A2', name: 'Cafe\u0301', state: 'available'}
+        ]
+      },
+      async connectTunnel() {
+        throw new Error('Listing must not open a tunnel')
+      }
+    }
+    await main(['adb', 'list'], dependencies)
+    const colored = print.mock.calls[0]!.arguments[0]
+    const expected = [
+      'SERIAL       DEVICE         STATUS',
+      'ANDROID-123  Galaxy A55 5G  Available',
+      'TAB          手机 📱        Reserved by you',
+      'A2           Cafe\u0301           Available'
+    ].join('\n') + '\n'
+    assert.equal(stripVTControlCharacters(colored), expected)
+    assert.match(colored, /\x1b\[32mAvailable\x1b\[39m/)
+    assert.match(colored, /\x1b\[36mReserved by you\x1b\[39m/)
+
+    process.env.NO_COLOR = '1'
+    await main(['adb', 'list'], dependencies)
+    assert.equal(print.mock.calls[1]!.arguments[0], expected)
+  })
+
   it('connects with Keychain by default and keeps explicit manual credentials independent', async t => {
     const login = {server: 'https://stf.invalid', email: 'tester@example.org', token: secret}
     const readLogin = t.mock.fn(async () => login)
@@ -230,7 +272,7 @@ describe('STF CLI command namespace and standalone package', () => {
     const [packed] = JSON.parse(stdout)
     const names = packed.files.map((file: {path: string}) => file.path).sort()
     assert.deepEqual(names, ['LICENSE', 'README.md', 'auth.mts', 'cli.mts', 'client.mts', 'keychain.mts',
-      'package.json', 'stc.mts', 'token-input.mts', 'types.mts'].sort())
+      'package.json', 'stc.mts', 'terminal.mts', 'token-input.mts', 'types.mts'].sort())
     assert.ok(packed.files.find((file: {path: string, mode: number}) =>
       file.path === 'stc.mts' && (file.mode & 0o111) !== 0), 'installed stc must be executable')
   })

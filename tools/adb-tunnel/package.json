@@ -1,6 +1,6 @@
 {
   "name": "@finservice/stc",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "STF CLI with token sign-in and remote ADB",
@@ -13,6 +13,7 @@
     "cli.mts",
     "auth.mts",
     "keychain.mts",
+    "terminal.mts",
     "token-input.mts",
     "client.mts",
     "types.mts",

@@ -1,4 +1,5 @@
 import type {Readable, Writable} from 'node:stream'
+import {terminalStyle, type TerminalOutput} from './terminal.mts'
 
 type TerminalInput = Readable & {
   isTTY?: boolean
@@ -9,7 +10,7 @@ type TerminalInput = Readable & {
 const maxLength = 8192
 
 export function readToken(
-  input: TerminalInput = process.stdin, output: Writable = process.stderr
+  input: TerminalInput = process.stdin, output: Writable & TerminalOutput = process.stderr
 ): Promise<string> {
   if (!input.isTTY || !input.setRawMode || input.readableEnded || input.destroyed) {
     return Promise.reject(new Error('Token login requires an interactive terminal'))
@@ -105,7 +106,7 @@ export function readToken(
       process.once('SIGINT', cancel)
       process.once('SIGTERM', cancel)
       prompted = true
-      output.write('STF access token: ')
+      output.write(terminalStyle(output)('cyan', 'STF access token: '))
       input.on('data', receive)
       input.resume()
     }

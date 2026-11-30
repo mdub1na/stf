@@ -111,6 +111,9 @@ checks your ADB key registration and reserves an available device in STF. Use
 `--adb /path/to/platform-tools/adb` to select the SDK executable used by Android
 Studio. From source, replace `stc` with `node tools/adb-tunnel/stc.mts`.
 
+In a terminal, `stc adb list` aligns columns to the widest cells. Redirected
+output remains tab-separated. Set `NO_COLOR=1` for plain terminal output.
+
 The STF card shows **ADB** while the gateway has an attached tunnel. With
 `STF_ADB_TUNNEL_GATEWAY_URL` configured on the STF app, the browser refreshes
 this status automatically. The app uses the private gateway origin and returns

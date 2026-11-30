@@ -9,7 +9,7 @@ import type {ArchiveFile} from './archive.mts'
 
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runtime = [
-  'stc.mts', 'cli.mts', 'auth.mts', 'keychain.mts', 'token-input.mts', 'client.mts', 'types.mts',
+  'stc.mts', 'cli.mts', 'auth.mts', 'keychain.mts', 'terminal.mts', 'token-input.mts', 'client.mts', 'types.mts',
   'package.json', 'package-lock.json', 'LICENSE', 'README.md'
 ]
 export interface ReleaseManifest {

@@ -13,10 +13,13 @@
 /rethinkdb_data/
 /temp/
 /tmp/
+# Only the root lockfile is tracked.
 package-lock.json
+!/package-lock.json
 yarn.lock
 /test-results/
 /lib/**/*.js
 /lib/types/wire.d.ts
 /lib/types/stfservice-wire.d.ts
 /res/common/lang/translations/
+__pycache__/

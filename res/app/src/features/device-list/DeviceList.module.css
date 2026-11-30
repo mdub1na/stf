@@ -21,9 +21,29 @@
   margin-left: auto;
 }
 
+.searchGroup {
+  max-width: 100%;
+}
+
+.customize {
+  flex: none;
+  transition: opacity 250ms ease, transform 250ms ease;
+}
+
+.customize[inert] {
+  opacity: 0;
+  transform: translateX(-6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .customize {
+    transition: none;
+  }
+}
+
 .search {
   width: 20em;
-  max-width: 100%;
+  min-width: 0;
 }
 
 .search input::-webkit-calendar-picker-indicator {
@@ -117,16 +137,27 @@
   color: var(--mantine-color-dimmed);
 }
 
+.tileBody,
 .tileLink {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
+  min-width: 0;
+}
+
+.tileBody {
   padding: var(--mantine-spacing-sm) var(--mantine-spacing-sm) 6px;
+}
+
+/* Extend the hit area into the tile padding without moving the content. */
+.tileLink {
+  align-self: stretch;
+  margin: calc(-1 * var(--mantine-spacing-sm)) calc(-1 * var(--mantine-spacing-sm)) 0;
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-sm) 0;
   color: inherit;
   text-decoration: none;
   text-align: center;
-  min-width: 0;
 }
 
 .photo {
@@ -296,8 +327,16 @@ tr:hover .noteEdit {
     height: 84px;
   }
 
-  .search {
+  .searchGroup {
     width: 100%;
+  }
+
+  .customize[inert] {
+    display: none;
+  }
+
+  .search {
+    flex: 1;
   }
 
   .toolbar {

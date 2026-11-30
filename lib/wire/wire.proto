@@ -92,6 +92,7 @@ enum MessageType {
   IosUnlockMessage            = 100;
   IosLockMessage              = 101;
   IosPowerMessage             = 102;
+  FoldablePostureMessage         = 104;
   GroupUserChangeMessage     = 1200;
   DeviceGroupChangeMessage   = 1201;
   DeviceOriginGroupMessage   = 1202;
@@ -488,6 +489,8 @@ message GroupMessage {
   repeated DeviceRequirement requirements = 3;
   optional string usage = 4;
   optional string leaseId = 5;
+  reserved 6;
+  optional bool screenLifecycle = 7;
 }
 
 message AutomationLeaseMessage {
@@ -501,6 +504,8 @@ message AutomationLeaseMessage {
 message AutoGroupMessage {
   required OwnerMessage owner = 1;
   required string identifier = 2;
+  optional string usage = 3;
+  optional uint32 timeout = 4;
 }
 
 message UngroupMessage {
@@ -513,6 +518,8 @@ message JoinGroupMessage {
   required OwnerMessage owner = 2;
   optional string usage = 3;
   optional string leaseId = 4;
+  reserved 5;
+  optional uint32 timeout = 6;
 }
 
 message JoinGroupByAdbFingerprintMessage {
@@ -530,6 +537,8 @@ message JoinGroupByVncAuthResponseMessage {
 }
 
 message AdbKeysUpdatedMessage {
+  // Set when a key was removed, so devices stop accepting it
+  optional string removedFingerprint = 1;
 }
 
 message VncAuthResponsesUpdatedMessage {
@@ -539,6 +548,7 @@ message LeaveGroupMessage {
   required string serial = 1;
   required OwnerMessage owner = 2;
   required string reason = 3;
+  optional string leaseId = 4;
 }
 
 // Input
@@ -554,6 +564,7 @@ message TouchDownMessage {
   optional float pressure = 5;
   optional string gestureId = 6;
   optional string reservationId = 7;
+  optional string screenSessionId = 8;
 }
 
 message TouchMoveMessage {
@@ -564,6 +575,7 @@ message TouchMoveMessage {
   optional float pressure = 5;
   optional string gestureId = 6;
   optional string reservationId = 7;
+  optional string screenSessionId = 8;
 }
 
 message TouchUpMessage {
@@ -571,12 +583,14 @@ message TouchUpMessage {
   required uint32 contact = 2;
   optional string gestureId = 3;
   optional string reservationId = 4;
+  optional string screenSessionId = 5;
 }
 
 message TouchCommitMessage {
   required uint32 seq = 1;
   optional string gestureId = 2;
   optional string reservationId = 3;
+  optional string screenSessionId = 4;
 }
 
 message TouchResetMessage {
@@ -585,18 +599,22 @@ message TouchResetMessage {
   optional bool cancel = 3;
   optional string reservationId = 4;
   optional bool cancelThrough = 5;
+  optional string screenSessionId = 6;
 }
 
 message GestureStartMessage {
   required uint32 seq = 1;
   optional string gestureId = 2;
   optional string reservationId = 3;
+  optional string screenSessionId = 4;
+  optional string displayRevision = 5;
 }
 
 message GestureStopMessage {
   required uint32 seq = 1;
   optional string gestureId = 2;
   optional string reservationId = 3;
+  optional string screenSessionId = 4;
 }
 
 message TypeMessage {
@@ -705,6 +723,8 @@ message LaunchActivityMessage {
 
 message RotateMessage {
   required int32 rotation = 1;
+  optional string requester = 2;
+  optional string reservationId = 3;
 }
 
 message ForwardTestMessage {
@@ -748,6 +768,12 @@ message StoreOpenMessage {
 }
 
 message ScreenCaptureMessage {
+}
+
+message FoldablePostureMessage {
+  required string mode = 1;
+  required string revision = 2;
+  required string requester = 3;
 }
 
 message ConnectStartMessage {

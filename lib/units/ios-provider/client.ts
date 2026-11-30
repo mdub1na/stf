@@ -6,6 +6,8 @@ export interface IosDeviceState {
   state: string
   generation: number
   instance?: string
+  coreDevice?: boolean
+  automationLease?: string
   ios?: IosDeviceStatus
   info?: {ProductType?: string, ProductVersion?: string, DeviceName?: string}
 }
@@ -42,7 +44,7 @@ export class PrototypeClient {
     return response
   }
 
-  async device(): Promise<IosDeviceState> {
-    return (await this.request('/device')).json() as Promise<IosDeviceState>
+  async device(signal?: AbortSignal): Promise<IosDeviceState> {
+    return (await this.request('/device', undefined, signal)).json() as Promise<IosDeviceState>
   }
 }

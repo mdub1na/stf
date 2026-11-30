@@ -229,9 +229,11 @@ You may have to change the `--auth-url` depending on which authentication method
 
 ### `stf-auth@.service`
 
-You have multiple options here. STF currently provides authentication units for [OAuth 2.0](http://oauth.net/2/) and [LDAP](https://en.wikipedia.org/wiki/Lightweight_Directory_Access_Protocol), plus a mock implementation that simply asks for a name and an email address.
+You have multiple options here. STF currently provides authentication units for [OAuth 2.0](http://oauth.net/2/) and [LDAP](https://en.wikipedia.org/wiki/Lightweight_Directory_Access_Protocol), plus a mock implementation that simply asks for a name and an email address. All of them read from the database (for example to look up the contact shown on the login page via `/auth/contact`), so every auth unit needs access to RethinkDB.
 
 #### Option A: Mock auth
+
+**Requires** the `rethinkdb-proxy-28015.service` unit on the same host.
 
 With the mock auth provider the user simply enters their name and email and the system trusts those values. This is what the development version uses by default. Obviously not very secure, but very easy to set up if you can trust your users.
 
@@ -242,8 +244,8 @@ This is a template unit, meaning that you'll need to start it with an instance i
 ```ini
 [Unit]
 Description=STF mock auth
-After=docker.service
-Requires=docker.service
+After=rethinkdb-proxy-28015.service
+BindsTo=rethinkdb-proxy-28015.service
 
 [Service]
 EnvironmentFile=/etc/environment
@@ -254,6 +256,8 @@ ExecStartPre=-/usr/bin/docker kill %p-%i
 ExecStartPre=-/usr/bin/docker rm %p-%i
 ExecStart=/usr/bin/docker run --rm \
   --name %p-%i \
+  --link rethinkdb-proxy-28015:rethinkdb \
+  -e "RETHINKDB_PORT_28015_TCP=tcp://rethinkdb:28015" \
   -e "SECRET=YOUR_SESSION_SECRET_HERE" \
   -p %i:3000 \
   devicefarmer/stf:latest \
@@ -263,6 +267,8 @@ ExecStop=-/usr/bin/docker stop -t 10 %p-%i
 ```
 
 #### Option B: OAuth 2.0
+
+**Requires** the `rethinkdb-proxy-28015.service` unit on the same host.
 
 We'll set up [Google's OAuth 2.0 provider](https://developers.google.com/identity/protocols/OpenIDConnect#appsetup) as an example, allowing users to log in with their Google accounts. You must be able to sign up for the API and configure the authorized URLs by yourself, we won't help you. You can see the callback URL in the unit config below. Proceed once you've received the client id and client secret.
 
@@ -275,8 +281,8 @@ This is a template unit, meaning that you'll need to start it with an instance i
 ```ini
 [Unit]
 Description=STF OAuth 2.0 auth
-After=docker.service
-Requires=docker.service
+After=rethinkdb-proxy-28015.service
+BindsTo=rethinkdb-proxy-28015.service
 
 [Service]
 EnvironmentFile=/etc/environment
@@ -287,6 +293,8 @@ ExecStartPre=-/usr/bin/docker kill %p-%i
 ExecStartPre=-/usr/bin/docker rm %p-%i
 ExecStart=/usr/bin/docker run --rm \
   --name %p-%i \
+  --link rethinkdb-proxy-28015:rethinkdb \
+  -e "RETHINKDB_PORT_28015_TCP=tcp://rethinkdb:28015" \
   -e "SECRET=YOUR_SESSION_SECRET_HERE" \
   -e "OAUTH_AUTHORIZATION_URL=https://accounts.google.com/o/oauth2/v2/auth" \
   -e "OAUTH_TOKEN_URL=https://www.googleapis.com/oauth2/v4/token" \
@@ -304,11 +312,15 @@ ExecStop=-/usr/bin/docker stop -t 10 %p-%i
 
 #### Option C: LDAP
 
-See `stf auth-ldap --help` and change one of the unit files above as required.
+**Requires** the `rethinkdb-proxy-28015.service` unit on the same host, like the other auth options.
+
+See `stf auth-ldap --help` and change one of the unit files above as required, keeping the `rethinkdb-proxy-28015.service` dependency and the `--link` and `RETHINKDB_PORT_28015_TCP` settings.
 
 **NOTE:** Don't forget to change the `--auth-url` option in the `stf-app` unit. For LDAP, the value should be `https://stf.example.org/auth/ldap/`.
 
 #### Option D: SAML 2.0
+
+**Requires** the `rethinkdb-proxy-28015.service` unit on the same host.
 
 This is one of the multiple options for authentication provided by STF. It uses [SAML 2.0](http://saml.xml.org/saml-specifications) protocol. If your company uses [Okta](https://www.okta.com/) or some other SAML 2.0 supported id provider, you can use it.
 
@@ -319,8 +331,8 @@ This is a template unit, meaning that you'll need to start it with an instance i
 ```ini
 [Unit]
 Description=STF SAML 2.0 auth
-After=docker.service
-Requires=docker.service
+After=rethinkdb-proxy-28015.service
+BindsTo=rethinkdb-proxy-28015.service
 
 [Service]
 EnvironmentFile=/etc/environment
@@ -331,6 +343,8 @@ ExecStartPre=-/usr/bin/docker kill %p-%i
 ExecStartPre=-/usr/bin/docker rm %p-%i
 ExecStart=/usr/bin/docker run --rm \
   --name %p-%i \
+  --link rethinkdb-proxy-28015:rethinkdb \
+  -e "RETHINKDB_PORT_28015_TCP=tcp://rethinkdb:28015" \
   -v /srv/ssl/id_provider.cert:/etc/id_provider.cert:ro \
   -e "SECRET=YOUR_SESSION_SECRET_HERE" \
   -e "SAML_ID_PROVIDER_ENTRY_POINT_URL=YOUR_ID_PROVIDER_ENTRY_POINT" \
@@ -383,7 +397,7 @@ ExecStart=/usr/bin/docker run --rm \
 
 **Requires** the `rethinkdb-proxy-28015.service` unit on the same host.
 
-The processor is the main workhorse of STF. It acts as a bridge between the devices and the app, and nearly all communication goes through it. You may wish to have more than one instance running.
+The processor is the main workhorse of STF. It acts as a bridge between the devices and the app, and nearly all communication goes through it. You may wish to have more than one instance running. The processor also owns the optional [SIM card change notifications](#sim-card-change-notifications).
 
 This is a template unit, meaning that you'll need to start it with an instance identifier. In this example the identifier has no special purpose, but having it allows you to start more than one unit on the same host.
 
@@ -410,6 +424,37 @@ ExecStart=/usr/bin/docker run --rm \
     --connect-dev-dealer tcp://devside.stf.example.org:7260
 ExecStop=-/usr/bin/docker stop -t 10 %p-%i
 ```
+
+### SIM card change notifications
+
+Two optional settings, both off by default, make STF report SIM card changes to an external webhook. The provider notices that the card in a connected device changed, and the processor delivers the event.
+
+On the **provider**, `--sim-refresh-interval` (env `STF_PROVIDER_SIM_REFRESH_INTERVAL`) is how often in milliseconds phone/SIM info is re-read while a device stays connected, so that a swap is noticed without a reconnect. The default `0` reads it only when the device connects, as before; the smallest accepted value is `10000`. The setting is passed on to every device unit.
+
+On the **processor**, `--sim-change-webhook-url` (env `STF_PROCESSOR_SIM_CHANGE_WEBHOOK_URL`) is the URL a JSON event is POSTed to whenever a device's ICCID is inserted, removed or replaced. With `--sim-change-webhook-secret` (env `STF_PROCESSOR_SIM_CHANGE_WEBHOOK_SECRET`) every request is signed in the `X-STF-Signature` header with `sha256=` followed by the HMAC-SHA256 of the raw body, so the receiver can verify authenticity. Delivery is best effort: three attempts with a one-second delay, then the failure is logged and dropped. STF does not queue or store events anywhere.
+
+```json
+{
+  "event": "sim.changed",
+  "change": "replaced",
+  "serial": "TA93003ELZ8",
+  "model": "Pixel 8",
+  "manufacturer": "Google",
+  "previous": {"iccid": "8944012345678", "imsi": "310260000000000", "imei": null},
+  "current": {"iccid": "8944087654321", "imsi": "310260111111111", "imei": "867400022047199"},
+  "timestamp": "2026-11-19T12:00:00.000Z"
+}
+```
+
+Known limitations on phones with more than one SIM slot:
+
+- STF tracks a single ICCID per device: the card of the **default mobile-data subscription**, which is not necessarily the one in slot 1.
+- A card in the other slot is invisible; swapping or removing it sends no event.
+- When Android switches the default data subscription (for example after the other card is removed), the remaining card is reported as `inserted` even though it never moved.
+- `imei` follows the slot, so it can change between events for the same phone.
+- A physical swap is usually reported as `removed` followed by `inserted` up to half a minute later, while the new card finishes loading, rather than as a single `replaced` event.
+
+The event body contains the IMSI and IMEI; treat delivered events as sensitive.
 
 ### `stf-provider@.service`
 
@@ -1055,6 +1100,8 @@ http {
 
     location /api/ {
       proxy_pass http://stf_api/api/;
+      # Automation captures and releases can wait up to 90 s for a provider.
+      proxy_read_timeout 120s;
     }
 
     location /s/image/ {
@@ -1128,3 +1175,36 @@ ExecStop=/usr/bin/docker stop -t 2 %p
 ```
 
 Start everything up and you should be good to go.
+
+## Embedding STF in an iframe (cookie options)
+
+By default STF sends its session cookie and its `XSRF-TOKEN` cookie exactly as it always has, without a `SameSite` attribute set by STF. A page on another origin that embeds STF in an `<iframe>` ([#710](https://github.com/DeviceFarmer/stf/issues/710)) will therefore not have those cookies sent along with cross-site requests, and login fails. Two options change this:
+
+| Option | Values | Environment variable |
+|--------|--------|----------------------|
+| `--cookie-same-site` | `lax`, `strict`, `none` | `COOKIE_SAME_SITE` or `STF_COOKIE_SAME_SITE` |
+| `--cookie-secure` / `--no-cookie-secure` | boolean | `COOKIE_SECURE` or `STF_COOKIE_SECURE` (`true`/`1`/`yes`, `false`/`0`/`no`) |
+
+Both are unset by default. Unset means the cookie attributes are unchanged from before the options existed. The options also read the per-command prefixed variables, for example `STF_APP_COOKIE_SAME_SITE` and `STF_AUTH_MOCK_COOKIE_SECURE`, which take precedence over the unprefixed ones. For a cross-site iframe use `--cookie-same-site none`; with that value the `XSRF-TOKEN` cookie is marked `Secure` automatically when the request arrives over HTTPS, and the session cookie is marked `Secure` by `cookie-session` under the same condition.
+
+Where the options apply:
+
+* `stf app` (the same options are read for the session cookie and the `XSRF-TOKEN` cookie).
+* `stf auth-mock` and `stf auth-ldap`.
+* `stf local` accepts the options and passes them on to the app unit and, when `--auth-type` is `mock` or `ldap`, to the auth unit.
+* `stf auth-oauth2`, `stf auth-openid` and `stf auth-saml2` do not accept these options, so their cookies are unchanged. Use them in a cross-site iframe only if their own cookie behaviour is acceptable to you.
+
+**HTTPS is required for `SameSite=None`.** Browsers discard `SameSite=None` cookies that are not `Secure`, so the iframe only works when STF is served over HTTPS. `--cookie-same-site none` together with `--no-cookie-secure` (or `COOKIE_SECURE=false` in the environment) is rejected at startup. Setting `--cookie-secure` while a request reaches STF over plain HTTP makes the cookie library fail with `Cannot send secure cookie over unencrypted connection`.
+
+In the usual deployment TLS is terminated by a reverse proxy and the STF units themselves speak plain HTTP. The proxy must then send `X-Forwarded-Proto: https` (in nginx, `proxy_set_header X-Forwarded-Proto $scheme;`; the example configuration below does not include this line). STF reads the header through Express `trust proxy`, which `stf app` always enables. `stf auth-mock` and `stf auth-ldap` enable it only when `--cookie-same-site none` or `--cookie-secure`/`--no-cookie-secure` is set. With `none`, these units log a warning at startup reminding you of the HTTPS requirement.
+
+Example for `stf-app@.service` and `stf-auth@.service` behind a TLS proxy:
+
+```
+stf app --port 3000 \
+  --auth-url https://stf.example.org/auth/mock/ \
+  --websocket-url wss://stf.example.org/ \
+  --cookie-same-site none
+```
+
+STF itself sets no `X-Frame-Options` or `frame-ancestors` header; if your proxy adds one, it must allow the embedding origin.

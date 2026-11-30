@@ -1,395 +1,233 @@
-# STF coordinator prototype
+# STF coordinator
 
-`stf coordinator` runs a separate STF process for trusted internal test workers.
-One instance owns a request queue, renewable device leases and a lease-scoped
-Appium gateway. Workers keep test scenarios, assertions and reports. STF keeps
-its device inventory, access groups and live viewer. Appium Grid keeps its
-WebDriver routing and node slots.
+`stf coordinator` schedules renewable iOS and Android device leases for external
+Appium clients. It reserves devices through STF, links each lease to a WebDriver
+session and verifies cleanup before making the device available again. Test code
+and reports stay with the client.
 
-This is a single-instance prototype. There is no coordinator web UI, user-role
-migration, test execution engine, multi-project authorization or Maestro runner.
-The deployment is opt-in and is not added to the farm GitOps root. Short hardware
-validation does not establish multi-hour reliability; record that separately.
+## Start the coordinator
 
-## Connection and lifecycle
+Run one coordinator per device and port pool. Use matching STF API, processor,
+and provider builds that support [automation leases](API.md#automation-leases).
+Use an STF access token from a dedicated service account that can see the
+devices it should schedule. Authorize its exact STF email on each STF API
+replica with `stf api --automation-lease-accounts` or
+`STF_API_AUTOMATION_LEASE_ACCOUNTS`. The value is a comma-separated list of
+service account emails. An empty list disables managed capture and renewal.
 
-```text
-Kotlin/CI worker -> coordinator API -> queue -> STF reservation
-                         |                       (usage=automation, leaseId)
-                         +-> lease WebDriver gateway -> Appium Grid -> phone
-                         +-> heartbeat, deadline and cleanup
+Appium requires a reachable Grid with slots for the devices you want to use.
+Android slots must advertise the provider pool's `appium:remoteAdbHost` and,
+when one host serves multiple ADB ports, `appium:adbPort`. iOS slots must
+advertise the device's `appium:udid` and `appium:platformVersion`. Configure the
+iOS Appium node's `appium:webDriverAgentUrl` to reach the existing WDA forward
+or an adapter for that WDA session. The [iOS runtime](ios-provider.md) pauses
+its WDA health probes during a coordinator lease and restores its session on
+release.
 
-STF viewer -------------------------------------------------------> live screen
+Keep the token files, ADB pool configuration and persistent state outside the
+checkout. The example prepares an operator token for local testing.
+
+```sh
+umask 077
+COORDINATOR_DIR=$(mktemp -d)
+mkdir "$COORDINATOR_DIR/state"
+install -m 600 /secure/stf-access-token "$COORDINATOR_DIR/stf-token"
+openssl rand -hex 32 > "$COORDINATOR_DIR/operator-token"
 ```
 
-1. A worker submits a device request with a unique `Idempotency-Key`.
-2. The request waits without holding a device. The scheduler serves the oldest
-   matching request; an unavailable model does not block unrelated requests.
-3. A ready, visible, unowned STF device and an appropriate free Grid slot must
-   both exist. Android also needs a provider-matched remote ADB port.
-4. The coordinator persists a lease and captures the phone through STF using
-   that lease ID as a fencing token. It returns a gateway URL and authoritative
-   connection capabilities.
-5. The worker creates one Appium session through that URL and sends independent
-   heartbeats while tests run. Appium commands do not renew the worker lease.
-6. The worker collects failure artifacts, quits Appium and releases the lease.
-   The coordinator verifies session cleanup, performs fenced STF release and
-   only then makes the device and port available again.
-
-A worker must use the returned WebDriver gateway, not the public Grid URL. The
-gateway binds session creation and commands to the current lease, preventing a
-late worker from commanding the next run's session. Requested device, platform,
-ADB host or port overrides that conflict with the lease are rejected.
-Each forwarded command also verifies current fenced STF ownership. One W3C
-capability set is accepted; nested `appium:options` and legacy
-`desiredCapabilities` overrides are rejected. The gateway rejects query strings,
-encoded path separators and traversal segments rather than forwarding arbitrary
-Grid HTTP routes.
-
-### Timeouts
-
-| Setting | Default | Meaning |
-|---|---:|---|
-| `lease-ttl-seconds` | 180 | Worker lease lifetime, extended by each accepted heartbeat |
-| `heartbeat-interval-seconds` | 30 | Recommended heartbeat interval returned to the worker |
-| `max-duration-seconds` | 21600 | Absolute lease duration ceiling (six hours) |
-| `poll-interval-seconds` | 1 | Scheduling and expiration check interval |
-| `upstream-timeout-seconds` | 30 | Individual upstream HTTP request timeout |
-| `max-parallel` | 10 | Maximum simultaneous leases; actual device/slot/port availability also limits it |
-
-A heartbeat renews an unexpired lease only up to its absolute deadline. A worker
-cannot revive an expired lease. Queue waiting time is controlled separately by
-`queueTimeoutSeconds` (default 3600 seconds) and does not consume a phone.
-Request queue and duration values are positive integer seconds, at most 86400;
-the requested duration must also fit the configured coordinator maximum.
-Startup configuration limits lease TTL to 3600 seconds, absolute duration to
-86400 seconds and individual upstream timeout to 300 seconds.
-
-For physical-device runs, set `--upstream-timeout-seconds` to 120–180 seconds
-when a cold Appium session may install/start UiAutomator2 or establish its iOS
-connection. The CLI default remains 30 seconds; it is suitable only when all
-required upstream operations complete within that budget. A short coordinator
-timeout during session creation produces an uncertain result and quarantine,
-even if Appium eventually succeeds. Configure the worker's WebDriver HTTP
-timeout to exceed the coordinator's budget; keep heartbeat on a separate
-execution thread while session creation or a slow command runs.
-
-STF ownership lasts longer than the worker lease to leave time for cleanup.
-The coordinator adds cleanup grace equal to the Appium idle timeout
-(120 seconds), twice the upstream timeout and 60 seconds:
-`STF ownership TTL = worker lease TTL + 180 + 2 × upstream timeout`, all in
-seconds. With the defaults this is 180 + 240 = 420 seconds. An upstream timeout
-of 120 seconds gives 420 seconds of grace and 600 seconds of STF ownership;
-180 seconds gives 540 seconds of grace and 720 seconds of ownership. This
-headroom allows the coordinator to stop a session and verify its release while
-the worker lease is already inactive. It does not extend the worker's right to
-send commands or its absolute run deadline. Expiry blocks gateway commands immediately;
-it does not immediately make a still-running phone available. Cleanup and
-quarantine maintain STF ownership while it is still possible to renew it.
-Viewer activity is never a worker heartbeat.
-
-Appium's command inactivity timeout is separate. Keep test-side HTTP timeouts,
-slow operations and heartbeat execution consistent. A long test can use many
-commands over hours; a long period with no commands may still terminate its
-Appium session. The prototype gateway controls the Appium idle capability.
-
-Ownership persistence acknowledgements are ordered per device within a processor.
-Use one processor for this prototype; distributing ownership transitions across
-several processors requires a separate ordering review.
-
-Durable state transitions are serialized, while STF/Grid network calls run
-outside that state queue. Allocations and cleanup on separate devices can run
-concurrently; heartbeat handling remains independent of a slow capture,
-inventory request or Appium command. Commands for one lease remain ordered,
-and only one cleanup operation for that lease runs at a time. After network
-responses return, the coordinator checks current state again, so a late capture
-or renewal cannot undo cancellation, expiry or shutdown.
-
-The prototype still runs one scheduling cycle at a time. A slow upstream call
-can delay the next queue/expiry maintenance pass; the WebDriver gateway rejects
-expired leases using the clock without waiting for that pass. Heartbeat, API
-latency and recovery under sustained load still need measurement before a
-multi-hour production run. A short demonstration does not establish that result.
-
-### Queue and lease states
-
-| Entity | State | Meaning |
-|---|---|---|
-| Request | `queued` | Waiting for matching resources |
-| Request | `allocated` | Has a lease ID; fetch that lease |
-| Request | `cancelled` | Worker/operator cancelled; a granted lease is cleaned if allocation raced cancellation |
-| Request | `expired` | Queue deadline elapsed |
-| Request | `failed` | Allocation could not be completed safely |
-| Lease | `allocating` | Persisted allocation/capture in progress |
-| Lease | `active` | Worker can renew and use its gateway |
-| Lease | `cleaning` | Commands blocked; upstream cleanup in progress |
-| Lease | `released` | Normal cleanup completed |
-| Lease | `expired` | Deadline/heartbeat cleanup completed |
-| Lease | `quarantined` | Safe cleanup could not be proved; resources remain held |
-
-On graceful shutdown, allocations stop and active leases are cleaned. On
-restart, saved queued requests remain queued, while old live or intermediate
-leases are recovered through cleanup before resources are issued again. Sessions
-are not resumed. Workers must handle terminal lease errors by ending that
-attempt and requesting a new lease with a new request key.
-
-The state file is atomic persistent JSON with restrictive permissions. Its
-parent directory must be writable. Keep it across pod replacement; do not run
-two processes against one state file or overlapping device/port pools. A missing
-or discarded state file must not be used to justify handing out phones from an
-interrupted run. Investigate upstream ownership/sessions before a deliberate
-state reset. A corrupt state file prevents safe startup.
-This prototype accepts state v1 only; a v2 file is rejected rather than converted
-or discarded.
-The prototype retains request/lease history in this file. New requests are
-rejected after 10000 saved requests; automatic history retention/compaction is
-future work. Reusing an existing idempotency key still reads its original
-request. Do not remove history or replace the state file during live leases.
-
-## API
-
-All `/api/v1` routes require authentication. They accept
-`Authorization: Bearer <coordinator API token>` or HTTP Basic with username
-`coordinator` and the same token as password. Basic authentication supports
-clients such as Appium Java Client at the WebDriver gateway. Use TLS for
-remote access; loopback port-forward is suitable for a local prototype.
-
-The worker token is a separate secret from the STF service-account token.
-Workers never need the STF token. Every authenticated prototype worker has the
-same internal principal and can inspect/cancel the shared queue and leases;
-restrict distribution of this token accordingly.
-
-| Method | Route | Result |
-|---|---|---|
-| GET | `/healthz` | Non-sensitive process health |
-| GET | `/readyz` | Non-sensitive readiness; 503 during recovery/shutdown or persistent-state failure |
-| GET | `/api/v1/status` | Authenticated coordinator counts/status |
-| POST | `/api/v1/requests` | 202 and `{ "request": ... }` |
-| GET | `/api/v1/requests/:id` | Current request |
-| DELETE | `/api/v1/requests/:id` | 202 cancellation/cleanup request |
-| GET | `/api/v1/leases` | `{ "leases": [...] }` |
-| GET | `/api/v1/leases/:id` | `{ "lease": ... }` |
-| POST | `/api/v1/leases/:id/renew` | Renew with `{}`; returns lease |
-| DELETE | `/api/v1/leases/:id` | 202 and lease cleanup state |
-| POST | `/api/v1/leases/:id/recover` | Retry cleanup of a quarantined lease with `{}` |
-| POST | `/api/v1/leases/:id/webdriver/session` | Create the lease's single W3C session |
-| any | `/api/v1/leases/:id/webdriver/session/:sessionId/...` | Forward only that lease's session commands |
-
-Request example (all device identities here are synthetic):
-
-```http
-POST /api/v1/requests
-Idempotency-Key: settings-demo-worker-1-attempt-1
-Content-Type: application/json
-
-{
-  "runId": "settings-demo",
-  "platform": "Android",
-  "model": "Example phone",
-  "queueTimeoutSeconds": 600,
-  "maxDurationSeconds": 21600
-}
-```
-
-`platform` is `Android` or `iOS`. `serial`, `model` and `provider` are optional
-exact-match filters. `runId` is a diagnostic label, not authorization. The same
-idempotency key and payload return the same request; a changed payload returns
-409. Retrying an HTTP timeout should reuse the key, avoiding duplicate leases.
-An intentional new attempt needs a new key.
-
-A lease response exposes its `id`, `state`, device metadata, ISO UTC `expiresAt`
-and `deadlineAt`, recommended `heartbeatIntervalSeconds`, `capabilities` and
-`webdriverUrl`. Device IDs are operational information: keep real response
-snapshots and logs private. Responses and persistent state do not contain tokens.
-
-Ordinary API errors use `{ "error": { "code": "...", "message": "..." } }`.
-Common statuses are 400 (invalid input), 401 (authentication), 404 (unknown
-resource), 409 (state/lease conflict) and 429 (request-history limit). WebDriver
-errors use the W3C response shape. An HTTP 202 cleanup response is not proof that
-the phone is already free: poll until a terminal lease state.
-Request bodies are limited to 1MiB. Upstream WebDriver responses are limited to
-32MiB. Use a reachable app URL rather than embedding a large app in JSON.
-
-### STF protocol requirements
-
-The coordinator uses ordinary STF API authentication and existing device-group
-visibility. Its service-account token needs access to the intended phones; a
-new STF user privilege role is unnecessary.
-
-The matching STF build extends capture with `leaseId` and adds:
-
-- `POST /api/v1/user/devices/:serial/automation/renew` with `{leaseId, timeout}`;
-- `POST /api/v1/user/devices/:serial/automation/release` with `{leaseId}`.
-
-`timeout` is milliseconds on Android and iOS. Provider acknowledgement verifies
-both the owner and exact lease ID. A stale worker under the same STF account
-cannot renew or release a newer lease. The included direct Kotlin client also
-uses a fresh lease ID and verifies the acknowledged reservation and runtime
-channel before cleanup. Legacy endpoints remain available; only coordinator-managed
-runs receive the coordinator's queue, port and session lifecycle guarantees. Deploy
-matching API, processor, Android device and iOS provider support before using
-coordinator reservations.
-
-### Android port pools and direct mode
-
-`--adb-pools-file` contains an array:
+Save your pool mapping as `adb-pools.json` in that directory. Use the provider
+name from STF inventory and a reachable ADB host. Reserve the Appium system
+ports for this coordinator and keep them disjoint from other consumers on the
+same host.
 
 ```json
 [
   {
-    "provider": "provider-one",
-    "host": "adb-one.stf.svc.cluster.local",
+    "provider": "android-provider",
+    "host": "adb.example.test",
     "port": 5037,
-    "systemPorts": [8200, 8201, 8202, 8203]
+    "systemPorts": [8200, 8201]
   }
 ]
 ```
 
-The provider value must match STF inventory and the Grid node's provider/ADB
-routing. Only list ports reachable through that ADB Service. Distinct leases
-on one remote host need distinct `systemPort` values; separate remote hosts
-can reuse the same number. Coordinator port reservations survive restart and
-are held through cleanup/quarantine.
-
-A direct STF/Appium run is outside this allocator and can use the same ADB
-host. During the prototype, use coordinator-only phones/pools or otherwise
-ensure direct runs do not overlap its devices and port range. Do not infer
-exclusive port ownership from Grid node count. Existing direct-mode Kotlin
-smoke tasks remain supported for controlled diagnostics.
-
-## Local start and operator inspection
-
-Build from the repository with its supported Node.js version, then prepare
-private files outside the checkout. The examples never print token contents.
-The STF account token file is obtained through normal STF account management.
-
-```sh
-node build.mts compile
-COORDINATOR_PRIVATE_DIR=$(mktemp -d)
-chmod 700 "$COORDINATOR_PRIVATE_DIR"
-mkdir -m 700 "$COORDINATOR_PRIVATE_DIR/state"
-install -m 600 /secure/stf-account-token "$COORDINATOR_PRIVATE_DIR/stf-token"
-openssl rand -hex 32 > "$COORDINATOR_PRIVATE_DIR/api-token"
-chmod 600 "$COORDINATOR_PRIVATE_DIR/api-token"
-```
-
-Save the actual pool mapping as `adb-pools.json` in that private directory.
-Use `[]` only for an iOS-only installation. Start one process:
+Use `[]` for an iOS-only setup.
 
 ```sh
 stf coordinator \
   --stf-api-url https://stf.example.test/api/v1 \
   --appium-grid-url https://grid.example.test \
-  --stf-token-file "$COORDINATOR_PRIVATE_DIR/stf-token" \
-  --api-token-file "$COORDINATOR_PRIVATE_DIR/api-token" \
-  --adb-pools-file "$COORDINATOR_PRIVATE_DIR/adb-pools.json" \
-  --state-file "$COORDINATOR_PRIVATE_DIR/state/coordinator.json" \
-  --upstream-timeout-seconds 180
+  --stf-token-file "$COORDINATOR_DIR/stf-token" \
+  --api-token-file "$COORDINATOR_DIR/operator-token" \
+  --adb-pools-file "$COORDINATOR_DIR/adb-pools.json" \
+  --state-file "$COORDINATOR_DIR/state/coordinator.json"
 ```
 
-The parent state directory must exist and be private/writable; create it before
-start. `--host` defaults to `127.0.0.1`, port to `8080`, and public URL to
-`http://127.0.0.1:8080`. For a different port also set `--public-url`.
-Every CLI option supports the `STF_COORDINATOR_` environment prefix, for example
-`STF_COORDINATOR_MAX_PARALLEL=2`. Token settings always name files; there is no
-plaintext `--api-token` or `--stf-token` option.
-
-To inspect authenticated APIs without putting tokens in command arguments,
-create a private curl configuration from the token file:
+Leave the process running and check readiness from another terminal.
 
 ```sh
-python3 - "$COORDINATOR_PRIVATE_DIR" <<'PY'
-import json
-import os
-import pathlib
-import sys
-root = pathlib.Path(sys.argv[1])
-token = (root / 'api-token').read_text().strip()
-config = root / 'curl.conf'
-config.write_text('header = ' + json.dumps('Authorization: Bearer ' + token) + '\n')
-os.chmod(config, 0o600)
-PY
-curl --fail-with-body --config "$COORDINATOR_PRIVATE_DIR/curl.conf" \
-  http://127.0.0.1:8080/api/v1/status
-curl --fail-with-body --config "$COORDINATOR_PRIVATE_DIR/curl.conf" \
-  http://127.0.0.1:8080/api/v1/leases
+curl --fail http://127.0.0.1:8080/readyz
 ```
 
-Use the request/lease IDs from JSON responses for renew, cancellation and
-cleanup inspection. Open the existing STF device page manually to observe its
-Automated status and live screen. The coordinator needs no browser automation.
+The default listen address and public URL are `127.0.0.1:8080` and
+`http://127.0.0.1:8080`. Set `--public-url` to the base URL clients use for
+Appium and use TLS for remote access. Every CLI option also accepts an
+`STF_COORDINATOR_` environment variable. See `stf coordinator --help` for the
+full list.
 
-## Farm deployment and rollback
+For Kubernetes, the [Helm chart](../kubernetes/helm/README.md#appium-coordinator)
+can deploy this process with an existing credentials Secret, a persistent claim
+and an external Grid. It is opt-in and renders one replica with `Recreate`.
+Use matching STF API, processor, provider and coordinator images. The chart's
+default STF 3.9.0 image predates the coordinator. Give each coordinator an exclusive device and system-port pool and its own
+state file. `Recreate` runs one replica at a time during a normal rollout.
 
-See [kuber/coordinator](../kuber/coordinator/README.md) for the opt-in manifests.
-Before applying, review a rendered private overlay with the immutable image,
-real pool mapping and worker-reachable public URL. Set explicit kubeconfig and
-context for every cluster operation; the shell's default cluster may be unrelated.
+The fork also provides [opt-in Kustomize manifests](../kuber/coordinator/README.md)
+and [Kotlin worker checks](../kuber/appium-tests/README.md#coordinator-prototype).
+Pin matching STF images and give the worker a public URL that it can reach.
+The Kustomize deployment disables Kubernetes service links because injected
+variables can overlap the `STF_COORDINATOR_` CLI configuration prefix.
 
-These manifests run the state-v1 prototype. Do not replace a newer state-v2
-deployment or mount its PVC with this image. Keep the newer image and state
-intact; use a separate state file/PVC for isolated prototype checks.
+## Credentials
 
-1. Deploy and verify the matching fenced STF API/processor/providers. Save the
-   prior immutable images and resource configuration for rollback.
-2. Create namespace `stf` if it does not already exist, and create
-   `stf-coordinator-credentials` from private files with keys `stf-token` and
-   `api-token`. Do not commit the Secret or generated manifests containing it.
-3. Apply the reviewed overlay; verify the PVC is bound, exactly one coordinator
-   pod runs, and `/readyz` succeeds. The Deployment uses `Recreate`, UID/GID1000,
-   an `fsGroup` writable state volume and read-only credential/config mounts.
-   Kubernetes service-link environment injection is disabled: variables such as
-   `STF_COORDINATOR_SERVICE_HOST` would otherwise collide with the strict
-   `STF_COORDINATOR_` CLI configuration prefix.
-   For cold physical-device Appium sessions, override the manifest's upstream
-   timeout from 30 to 120–180 seconds and review the worker HTTP timeout and
-   shutdown grace together. A forced shutdown preserves uncertain state for
-   recovery rather than declaring the device free.
-4. For a local demo, set public URL to `http://127.0.0.1:18080` before allocation
-   and port-forward `18080:8080`. For cluster workers use the Service DNS URL.
-   There is no public Ingress or DNS requirement in the prototype.
-5. Start small: free diagnostic Android/iOS devices, short Settings scenarios,
-   then queue, heartbeat expiry, cancellation and restart recovery exercises.
-   Confirm session count, STF ownership and port cleanup after each exercise.
-6. To stop, stop submitting requests, cancel queued requests and release active
-   leases. Poll cleanup completion. Investigate any quarantined leases and use
-   their recover endpoint only when retrying cleanup is appropriate.
-7. After cleanup, scale `stf-coordinator` to zero. Preserve the PVC and private
-   state snapshot. If rolling back protocol/provider images, first verify no
-   coordinator sessions or reservations remain, then restore the saved images.
-   Delete the temporary credentials only after they are no longer needed.
-
-Do not delete the PVC as a normal restart or rollback step. Do not release STF
-ownership manually to bypass uncertain Appium cleanup. Quarantine is an operator
-signal to inspect upstream sessions/device state and retry recovery; it is not
-an invitation to reset state and issue the phone again.
-
-The default NetworkPolicy permits API clients in namespace `stf` or namespaces
-labelled `stf-coordinator-access=allowed`. Egress permits cluster DNS, STF API
-TCP3000 and Grid router TCP4444. No direct ADB connection is needed from the
-coordinator. Adapt these exact selectors if upstream URLs or cluster DNS differ.
-
-## Checking the prototype
-
-Use the supported Node.js version, JDK 17 or later, and `kubectl` with Kustomize.
-Run the device-free server, worker-client and shared WDA regressions:
+The STF token stays with the coordinator. For shared use, pass
+`--project-tokens-file` with a private JSON document containing `version: 1`
+and a `projects` array. Each project has a unique `id`, a lowercase SHA-256
+`tokenSha256` and a positive integer `maxParallel`. Give the client the
+original project token. Generate project tokens randomly, like the operator
+token. The coordinator stores only a fast SHA-256 digest, which is safe only for
+random tokens, not for chosen passwords. Save the token to give the client and
+print the digest for `tokenSha256`:
 
 ```sh
-npm test
-(cd kuber/appium-tests && ./gradlew test --console=plain)
-node --test kuber/appium-tests/ios-node/*.test.mjs
-kubectl kustomize kuber/coordinator
+umask 077
+openssl rand -hex 32 | tr -d '\n' > "$COORDINATOR_DIR/project-a-token"
+openssl dgst -sha256 -r "$COORDINATOR_DIR/project-a-token" | cut -d' ' -f1
 ```
 
-For hardware checks, start the coordinator with private credentials, an isolated
-state file and an explicit device/port pool. Run the opt-in Kotlin coordinator
-Settings tasks described in the [worker guide](../kuber/appium-tests/README.md#coordinator-prototype).
-Check allocation, queue waiting, independent heartbeats, cancellation and
-recovery; verify terminal leases, Grid session removal, STF ownership release
-and port reuse after each run. Test stale renew/release requests against a
-replacement lease as well.
+Each project has its own idempotency keys, requests,
+leases and concurrency limit. The operator token can inspect all projects,
+revoke their leases and run recovery. Keep it separate from project credentials.
 
-Fixture checks and short Settings runs do not establish multi-hour reliability,
-large-queue throughput or fairness under sustained contention. Record those
-measurements separately. Keep response snapshots, real device identifiers,
-credentials and detailed logs in private operator storage.
+The API and WebDriver gateway accept a Bearer token or HTTP Basic authentication
+with username `coordinator` and the token as password. Both enforce the project's
+access to each lease.
+
+## Request and use a device
+
+Submit a request with a unique `Idempotency-Key`. For seven days from
+submission, repeat that key and the same payload if the request times out.
+A changed payload for a retained key returns HTTP 409. For the example, set
+`COORDINATOR_DIR` to the directory created when starting the coordinator.
+
+```sh
+printf 'header = "Authorization: Bearer %s"\n' \
+  "$(cat "$COORDINATOR_DIR/operator-token")" > "$COORDINATOR_DIR/curl.conf"
+curl --fail --config "$COORDINATOR_DIR/curl.conf" \
+  --header 'Idempotency-Key: android-smoke-1' \
+  --json '{"runId":"android-smoke","runner":"appium","platform":"Android","maxDurationSeconds":600}' \
+  http://127.0.0.1:8080/api/v1/requests
+```
+
+The optional `runner` field accepts `appium`. Use `serial`, `model` and
+`provider` to filter devices. Requests remain queued without holding a device
+while STF or Grid has no matching slot. Poll the request for its `leaseId`,
+then fetch the lease and wait for `active`.
+
+Create a W3C session at the returned `webdriverUrl` and use the lease's
+`connection.capabilities`. The gateway binds one session to the lease and
+rejects overrides of the device and its assigned ADB route. It accepts
+`browserName`, `acceptInsecureCerts`, `pageLoadStrategy`, `timeouts`,
+`unhandledPromptBehavior` and `strictFileInteractability` as W3C options.
+Select an installed Android app with `appium:appPackage` and
+`appium:appActivity`, or an installed iOS app with `appium:bundleId`.
+Other accepted Appium options are
+`appium:appWaitPackage`, `appium:appWaitActivity`, `appium:appWaitDuration`,
+`appium:appWaitForLaunch`, `appium:autoGrantPermissions`,
+`appium:disableWindowAnimation`, `appium:language`, `appium:locale` and
+`appium:skipDeviceInitialization`. Host paths, app upload through session
+capabilities, and emulator options are rejected.
+
+Renew on a separate timer at the returned `heartbeatIntervalSeconds`.
+WebDriver activity does not renew the lease. The default worker lease
+lifetime is 180 seconds and the default absolute limit is six hours. The
+coordinator enforces both limits and rejects commands after expiry. For slow
+Grid operations, set `--upstream-timeout-seconds` and give the client a longer
+HTTP timeout. STF providers cap each managed capture or renewal timeout at
+73 minutes and enforce a fixed ceiling of 24 hours plus 73 minutes from
+capture, including the maximum cleanup window. These provider limits apply
+even outside the coordinator.
+
+Close the Appium session, then release the lease.
+A cleanup request returns HTTP 202. Poll the lease to see whether cleanup
+finished or the device entered quarantine.
+
+| Method | Coordinator path | Purpose |
+| --- | --- | --- |
+| GET | `/healthz`, `/readyz` | Process health and readiness |
+| GET | `/api/v1/status` | Queue and lease counts |
+| POST | `/api/v1/requests` | Queue a device request |
+| GET, DELETE | `/api/v1/requests/:id` | Read or cancel a request |
+| GET | `/api/v1/leases` | List leases |
+| GET, DELETE | `/api/v1/leases/:id` | Read or release a lease. Operators can release across projects |
+| POST | `/api/v1/leases/:id/renew` | Renew an active lease with an empty JSON object |
+| POST | `/api/v1/leases/:id/recover` | Retry quarantined cleanup as an operator |
+| POST | `/api/v1/maintenance` | Drain an iOS device as an operator |
+| GET, DELETE | `/api/v1/maintenance/:id` | Read or complete an iOS drain |
+
+## Recovery and maintenance
+
+Use the coordinator operator token with `DELETE /api/v1/leases/:id` to revoke
+the exact lease in any project. The coordinator confirms Appium session cleanup
+with Grid before releasing the STF reservation. Poll the lease after HTTP 202.
+If the coordinator is unavailable, restore it with its existing state file and
+let recovery finish before retrying the request.
+
+Keep the state file across restarts. Startup recovers interrupted leases before
+reusing their devices. A lease remains quarantined if cleanup cannot be proved.
+Each project can retain up to 10,000 requests. The coordinator prunes resolved
+history after seven days from submission and keeps queued requests and requests
+whose leases still hold resources.
+Use the recovery endpoint with `{}` to retry ordinary cleanup. STF allows
+90 seconds for a release and the coordinator's STF client allows at least
+95 seconds. STF records a durable receipt for the exact account and lease ID,
+so a retry can confirm that release without touching another reservation.
+
+An unconfirmed Appium capture can reach the provider after a timeout. To
+reconcile that specific quarantine, pause submissions, finish active work
+and stop the coordinator. Stop every STF API replica, APP and DEV triproxy,
+processor and affected provider that could still hold or deliver the original
+capture. Confirm those processes exited, restart them and wait for the device
+and Grid to report it free. Restart the coordinator with the same state file.
+Then send the exact `serial`, `reconcileUnowned: true`,
+`captureTransportRetired: true` and a `reason` to the recovery endpoint. The
+coordinator checks that the capture safety window expired and that the device
+has no other owner or session. It records the acknowledgment in lease history.
+
+iOS allocations require fresh WebDriverAgent signing telemetry that covers the
+requested duration plus five minutes. To drain an iOS device, post its
+`serial` and an `operationId` UUID to `/api/v1/maintenance`. The drain prevents
+new allocations while current leases finish. Complete it once the device is
+free, its signing profile covers the coordinator's duration limit and Grid
+confirms the slot is available. Drains survive restart. The loader accepts v1
+state and writes v2, which older v1-only coordinators cannot load. If persistent
+state contains an unsupported runner, startup stops and preserves the state file.
+
+The [on-demand WDA renewal tool](../tools/wda-renewal/README.md) uses this drain
+while it installs and verifies a new WebDriverAgent build on one iPhone.
+
+Pause submissions and finish/release active leases before a coordinated upgrade
+or credential rotation. Back up the state file and keep its PVC so the
+coordinator can recover and verify outstanding leases. Experimental state containing
+Maestro history is unsupported by this Appium-only coordinator, including
+resolved history. Preserve it and plan an explicit migration before switching
+images. Do not roll a v2 state file back to a v1-only runtime. A replacement
+coordinator recovers interrupted leases before becoming ready. During normal
+recovery `/healthz` remains live and `/readyz` returns 503. A state write failure
+logs the cause and makes `/healthz` return 503 so Kubernetes can restart it.
+
+The STF token, operator token, project policy and ADB pool configuration are
+loaded at startup. Restart the single coordinator after changing these files.
+When rotating credentials, retain the STF account identity until all leases
+captured by it have confirmed cleanup. The Helm deployment allows 120 seconds for shutdown and cleanup and preserves unfinished work in state
+for recovery after replacement.

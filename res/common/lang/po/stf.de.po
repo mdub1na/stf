@@ -94,6 +94,10 @@ msgstr "Aktive Gruppen"
 msgid "Activity"
 msgstr "Aktivität"
 
+#: res/app/src/ui/AppLayout.tsx:243
+msgid "ADB key {{key}} is already registered to another account."
+msgstr ""
+
 #: res/app/src/features/settings/keys/AdbKeysCard.tsx:140
 msgid "ADB Keys"
 msgstr "ADB-Schlüssel"
@@ -777,6 +781,19 @@ msgstr "Finde Gerät"
 #: res/app/src/ui/modals.tsx:183
 msgid "Fingerprint"
 msgstr "Fingerabdruck"
+
+#: res/app/src/features/control/device-control/DeviceControlPanel.tsx:92
+msgid "Fold"
+msgstr ""
+
+#: res/app/src/features/control/device-control/DeviceControlPanel.tsx:80
+#: res/app/src/features/control/device-control/DeviceControlPanel.tsx:97
+msgid "Foldable posture"
+msgstr ""
+
+#: res/app/src/features/control/device-control/DeviceControlPanel.tsx:94
+msgid "Follow hinge"
+msgstr ""
 
 #: res/app/src/features/control/panes/info/InfoPane.tsx:218
 msgid "FPS"
@@ -2479,6 +2496,10 @@ msgstr "Nicht autorisiert"
 #: res/app/src/features/settings/groups/rules.ts:105
 msgid "Unauthorized class while device list is not empty"
 msgstr "Unzulässige Klasse, solange die Geräteliste nicht leer ist"
+
+#: res/app/src/features/control/device-control/DeviceControlPanel.tsx:93
+msgid "Unfold"
+msgstr ""
 
 #: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:73
 msgid "Uninstall"

@@ -694,6 +694,30 @@ describe('coordinator session isolation and uncertain cleanup', () => {
     assert.equal(body.capabilities.alwaysMatch['appium:appPackage'], 'example.app')
   })
 
+  it('only lets an Android client disable logcat capture', async() => {
+    const {engine, allocate, create, farm} = await fixture()
+    const lease = await allocate()
+    for (const capabilities of [
+      {'appium:skipLogcatCapture': false}, {'appium:skipLogcatCapture': 'true'}
+    , {'appium:skipLogcatCapture': 1}, {skipLogcatCapture: true}
+    , {'appium:logcatFilterSpecs': ['*:S']}, {'appium:logcatFormat': 'brief'}
+    ]) {
+      await rejectCode(create(lease.id, capabilities), 'invalid_capabilities', 400)
+    }
+    for (const [always, first] of [[false, true], [true, false], [true, true]]) {
+      await rejectCode(engine.webdriver(lease.id, 'POST', '/session', {
+        capabilities: {alwaysMatch: {'appium:skipLogcatCapture': always}
+          , firstMatch: [{'appium:skipLogcatCapture': first}]}
+      }), 'invalid_capabilities', 400)
+    }
+    assert.equal(farm.webdriverCalls.length, 0)
+    assert.equal(engine.leaseView(lease.id).state, 'active')
+    await create(lease.id, {'appium:skipLogcatCapture': true})
+    assert.deepEqual(farm.webdriverCalls[0]!.body, {capabilities: {alwaysMatch: {
+      ...lease.capabilities, 'appium:skipLogcatCapture': true, 'stf:leaseId': lease.id
+    }, firstMatch: [{}]}})
+  })
+
   it('accepts Java-client platformName casing and retains canonical capabilities', async() => {
     for (const platform of ['Android', 'iOS'] as const) {
       const farm = new FakeFarm()
@@ -704,6 +728,10 @@ describe('coordinator session isolation and uncertain cleanup', () => {
           , 'appium:udid': 'PHONE-A', 'appium:platformVersion': '27.0'}}]}]
       const {allocate, create} = await fixture({}, farm)
       const lease = await allocate({platform})
+      if (platform === 'iOS') {
+        await rejectCode(create(lease.id, {'appium:skipLogcatCapture': true}), 'invalid_capabilities', 400)
+        assert.equal(farm.webdriverCalls.length, 0)
+      }
       await create(lease.id, {platformName: platform.toUpperCase()})
       const body = farm.webdriverCalls[0]!.body as {capabilities: {
         alwaysMatch: Record<string, unknown>}}

@@ -1073,8 +1073,14 @@ export class Coordinator {
         (body as Record<string, unknown>).desiredCapabilities) {
       throw new CoordinatorError(400, 'invalid_capabilities', 'Expected one W3C capability set')
     }
-    const supplied = {...capabilities.alwaysMatch
-      , ...(capabilities.firstMatch || [{}])[0]}
+    const alwaysMatch = capabilities.alwaysMatch || {}
+    const firstMatch = capabilities.firstMatch?.[0] || {}
+    const skipLogcatCapability = 'appium:skipLogcatCapture'
+    if (Object.hasOwn(alwaysMatch, skipLogcatCapability) && Object.hasOwn(firstMatch, skipLogcatCapability)) {
+      throw new CoordinatorError(400, 'invalid_capabilities',
+        'The logcat capture capability must not be specified twice')
+    }
+    const supplied = {...alwaysMatch, ...firstMatch}
     const protectedKeys = new Set(['platformName', 'appium:udid', 'appium:systemPort'
       , 'appium:remoteAdbHost', 'appium:adbPort', 'appium:automationName', 'appium:platformVersion'
       , 'appium:suppressKillServer', 'suppressKillServer'
@@ -1090,12 +1096,18 @@ export class Coordinator {
     , 'appium:bundleId': 'string', 'appium:autoGrantPermissions': 'boolean'
     , 'appium:disableWindowAnimation': 'boolean', 'appium:language': 'string'
     , 'appium:locale': 'string', 'appium:skipDeviceInitialization': 'boolean'
+    , [skipLogcatCapability]: 'boolean'
     , 'appium:deviceName': 'string', 'appium:autoAcceptAlerts': 'boolean'
     , 'appium:autoDismissAlerts': 'boolean', 'appium:orientation': 'string'
     , 'appium:waitForIdleTimeout': 'number', 'appium:wdaEventloopIdleDelay': 'number'
     , 'appium:appLaunchStateTimeoutSec': 'number'
     }
     for (const [key, value] of Object.entries(supplied)) {
+      if (key === skipLogcatCapability &&
+          (lease.device.platform !== 'Android' || value !== true)) {
+        throw new CoordinatorError(400, 'invalid_capabilities',
+          'Appium logcat capture can only be disabled on Android')
+      }
       if (protectedKeys.has(key) || Object.hasOwn(lease.capabilities, key)) {
         const matching = key === 'platformName' ?
           typeof value === 'string' &&

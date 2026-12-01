@@ -9,8 +9,8 @@ msgstr ""
 "Language: ru\n"
 "Plural-Forms: nplurals=4; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : n%10==0 || (n%10>=5 && n%10<=9) || (n%100>=11 && n%100<=14)? 2 : 3);\n"
 
-msgid "Sign in with GitLab"
-msgstr "Войти через GitLab"
+msgid "Sign in with Keycloak"
+msgstr "Войти через Keycloak"
 
 msgid "Unable to log out. Please try again."
 msgstr "Не удалось выйти. Попробуйте ещё раз."
@@ -1939,6 +1939,10 @@ msgstr "Показать манифест"
 msgid "Show Screen"
 msgstr "Показать экран"
 
+#: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:246
+msgid "Sign and install"
+msgstr "Подписать и установить"
+
 #: res/app/src/features/control/panes/automation/StoreAccountCard.tsx:157
 msgid "Sign In"
 msgstr "Войти"
@@ -1954,6 +1958,18 @@ msgstr "Войдите с помощью учетной записи LDAP"
 #: res/app/src/features/control/panes/automation/StoreAccountCard.tsx:188
 msgid "Sign Out"
 msgstr "Выйти"
+
+#: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:190
+msgid ""
+"Signed IPAs keep their signature. STF signs unsigned IPAs when "
+"signing is available."
+msgstr ""
+"Подписанные IPA сохраняют свою подпись. Если подпись доступна, STF "
+"подписывает неподписанные IPA."
+
+#: res/app/src/core/install.ts:65
+msgid "Signing IPA..."
+msgstr "Подписание IPA..."
 
 #: res/app/src/features/control/panes/automation/DeviceSettingsCard.tsx:32
 msgid "Silent Mode"
@@ -2514,10 +2530,6 @@ msgstr "Неизвестная неисправность"
 #: res/app/src/ui/IosDeviceHealth.tsx:71
 msgid "Updated"
 msgstr "Обновлено"
-
-#: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:188
-msgid "Upload an IPA signed for this iPhone. STF does not sign apps."
-msgstr "Загрузите IPA, подписанный для этого iPhone. STF не подписывает приложения."
 
 #: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:205
 #: res/app/src/features/control/panes/dashboard/install/InstallCard.tsx:206

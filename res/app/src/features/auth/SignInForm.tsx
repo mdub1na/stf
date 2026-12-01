@@ -14,7 +14,7 @@ import {
   , Title
   , Tooltip
 } from '@mantine/core'
-import {IconAlertCircle, IconBrandGitlab, IconLock, IconMail, IconUser} from '@tabler/icons-react'
+import {IconAlertCircle, IconLock, IconMail, IconUser} from '@tabler/icons-react'
 import {api, ApiError} from '@/core/api'
 import {useContactEmail} from '@/core/contact'
 import {useTranslation} from '@/core/i18n'
@@ -99,8 +99,8 @@ export function SignInForm({mode}: {mode: Mode}) {
         </Stack>
         {mode === 'oauth' ?
           <Button component='a' href='/auth/oauth/start' size='md' fullWidth
-            leftSection={<IconBrandGitlab size={20} />}>
-            {t('Sign in with GitLab')}
+            leftSection={<IconLock size={20} />}>
+            {t('Sign in with Keycloak')}
           </Button> :
         <form name='signin' noValidate onSubmit={submit}>
           <Stack>

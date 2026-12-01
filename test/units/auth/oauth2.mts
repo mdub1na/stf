@@ -253,6 +253,15 @@ describe('auth-oauth2 HTTP flow', function() {
     expect(accountLookups).to.equal(0)
   })
 
+  it('should reject a farm group allowlist denial before account lookup', async function() {
+    profile = {access_denied: true}
+    var login = await start()
+    var response = await completeLogin(login.cookie, login.location.searchParams.get('state')!)
+    expect(response.status).to.equal(403)
+    expect(response.headers.get('location')).to.equal(null)
+    expect(accountLookups).to.equal(0)
+  })
+
   it('should reject an invalid state before accessing the token endpoint', async function() {
     var login = await start()
     expect((await completeLogin(login.cookie, 'wrong-state')).status).to.equal(403)

@@ -214,6 +214,10 @@
               "coreDevice": {
                 "type": "boolean"
               },
+              "autoScreenSleep": {
+                "type": "boolean",
+                "default": false
+              },
               "prototypeImage": { "$ref": "#/definitions/imageOverride" },
               "prototypeEnv": {
                 "type": "object",

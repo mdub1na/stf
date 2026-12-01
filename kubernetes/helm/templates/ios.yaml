@@ -137,6 +137,9 @@ spec:
             {{- with .marketName }}
             - {{ printf "--market-name=%s" . | quote }}
             {{- end }}
+            {{- if .autoScreenSleep }}
+            - --auto-screen-sleep
+            {{- end }}
           ports: [{name: screen, containerPort: 17440}]
           securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{ toYaml (default $r.Values.core.resources .resources) | nindent 12 }}

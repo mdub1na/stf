@@ -22,10 +22,12 @@ import logger from '../../util/logger.js'
 import pathutil from '../../util/pathutil.js'
 import cookieutil, {type CookieUnitOptions} from '../../util/cookieutil.js'
 
+import adbTunnelStatus from './middleware/adb-tunnel-status.js'
 import auth from './middleware/auth.js'
 import deviceIconMiddleware from './middleware/device-icons.js'
 import browserIconMiddleware from './middleware/browser-icons.js'
 import appstoreIconMiddleware from './middleware/appstore-icons.js'
+import entryStatic from './middleware/entry-static.js'
 
 import markdownServe from 'markdown-serve'
 
@@ -39,6 +41,7 @@ interface AppOptions extends CookieUnitOptions {
   authUrl: string
   websocketUrl: string
   userProfileUrl?: string
+  adbTunnelGatewayUrl?: string
 }
 
 interface AppState {
@@ -46,6 +49,7 @@ interface AppState {
     websocketUrl: string
     stfVersion: string
     userProfileUrl?: string
+    adbTunnelStatusEnabled?: boolean
   }
   user: unknown
 }
@@ -54,6 +58,7 @@ export default function(options: AppOptions) {
   var log = logger.createLogger('app')
   var app = express()
   var server = http.createServer(app)
+  const adbGatewayUrl = options.adbTunnelGatewayUrl ?? process.env.STF_ADB_TUNNEL_GATEWAY_URL
 
   cookieutil.warnIfInsecureSameSiteNone(options, log)
 
@@ -73,8 +78,7 @@ export default function(options: AppOptions) {
   if (fs.existsSync(pathutil.resource('build'))) {
     log.info('Using pre-built resources')
     app.use(compression())
-    app.use('/static/app/build/entry',
-      serveStatic(pathutil.resource('build/entry')))
+    app.use('/static/app/build/entry', entryStatic(pathutil.resource('build/entry')))
     app.use('/static/app/build', serveStatic(pathutil.resource('build'), {
       maxAge: '10d'
     }))
@@ -98,8 +102,7 @@ export default function(options: AppOptions) {
 
   app.use('/static/logo',
     serveStatic(pathutil.resource('common/logo')))
-  app.use(serveFavicon(pathutil.resource(
-    'common/logo/exports/STF-128.png')))
+  app.use(serveFavicon(pathutil.resource('common/logo/exports/favicon.ico')))
 
   app.use(function(req, res, next) {
     res.set('Cache-Control', 'no-store')
@@ -118,6 +121,10 @@ export default function(options: AppOptions) {
     secret: options.secret
   , authUrl: options.authUrl
   }))
+
+  if (adbGatewayUrl) {
+    app.get('/app/api/v1/adb-tunnel/active', adbTunnelStatus(adbGatewayUrl))
+  }
 
   // This needs to be before the csrf() middleware or we'll get nasty
   // errors in the logs. The dummy endpoint is a hack used to enable
@@ -168,6 +175,9 @@ export default function(options: AppOptions) {
       state.config.userProfileUrl = (function() {
         return options.userProfileUrl
       })()
+    }
+    if (adbGatewayUrl) {
+      state.config.adbTunnelStatusEnabled = true
     }
 
     res.type('application/javascript')

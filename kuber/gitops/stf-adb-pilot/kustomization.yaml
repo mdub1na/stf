@@ -1,0 +1,37 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# INACTIVE: the STF Argo Application still uses ../stf-gitlab.
+# Replace the marker with a verified GHCR digest before proposing activation.
+namespace: stf
+
+resources:
+  - ../stf-gitlab
+  - gateway-deployment.yaml
+  - gateway-service.yaml
+  - gateway-ingress.yaml
+
+configMapGenerator:
+  - name: stf-adb-gateway
+    files:
+      - gateway.json
+
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: stf-app
+      spec:
+        template:
+          spec:
+            containers:
+              - name: stf-app
+                env:
+                  - name: STF_ADB_TUNNEL_GATEWAY_URL
+                    value: http://stf-adb-gateway:8080
+
+images:
+  - name: stf-adb-gateway
+    newName: ghcr.io/mdub1na/stf-adb-gateway
+    newTag: unpublished-do-not-apply

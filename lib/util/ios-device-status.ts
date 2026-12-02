@@ -19,6 +19,31 @@ export interface IosDeviceStatus {
   }
 }
 
+export const wdaProfileWarningWindowMs = 48 * 3600000
+
+export function wdaProfileExpiryState(
+  expiresAt: number, now = Date.now()
+): 'valid' | 'expiring' | 'expired' {
+  const remaining = expiresAt - now
+  if (remaining <= 0) {
+    return 'expired'
+  }
+  return remaining <= wdaProfileWarningWindowMs ? 'expiring' : 'valid'
+}
+
+export function iosMajorVersion(version: unknown): number | null {
+  if (typeof version !== 'string' || !/^[1-9]\d*(?:\.\d+)*$/.test(version)) {
+    return null
+  }
+  const major = Number(version.split('.', 1)[0])
+  return Number.isSafeInteger(major) ? major : null
+}
+
+export function iosUsesWdaScreen(version: unknown): boolean {
+  const major = iosMajorVersion(version)
+  return major !== null && major < 27
+}
+
 // Use the existing property message without changing Android's wire fields.
 export function decodeIosDeviceStatus(input: unknown): IosDeviceStatus | null {
   try {

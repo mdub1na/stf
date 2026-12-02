@@ -52,10 +52,11 @@ Thank you to all the people who have already contributed to STF!
     * Run any `adb` command locally, including shell access
     * [Android Studio](http://developer.android.com/tools/studio/index.html) and other IDE support, debug your app while watching the device screen on your browser
     * Supports [Chrome remote debug tools](https://developer.chrome.com/devtools/docs/remote-debugging)
+    * [STF CLI (stc)](tools/adb-tunnel/README.md) for token sign-in and remote ADB over verified HTTPS/WebSocket
   - File Explorer to access device file system
   - Experimental VNC support (work in progress)
 * Monitor your device inventory
-  - See which devices are connected, offline/unavailable (indicating a weak USB connection), unauthorized or unplugged
+  - See which devices are connected, offline/unavailable (indicating a weak USB connection), unauthorized or unplugged. See [device states](doc/device-states.md) for what each state means
   - See who's using a device
   - Search devices by phone number, IMEI, ICCID, Android version, operator, product name, group name and/or many other attributes with easy but powerful queries
   - Show a bright red screen with identifying information on a device you need to locate physically
@@ -140,6 +141,7 @@ On Windows you're on your own. In theory you might be able to get STF installed 
 We also provide a [Docker](http://docker.com/) container in the [Docker Hub](https://hub.docker.com/) as [devicefarmer/stf](https://hub.docker.com/r/devicefarmer/stf). You can use our [Dockerfile](Dockerfile) as guidance if you'd prefer to do the installation yourself.
 The [docker-compose.yaml](docker-compose.yaml) runs STF units as separate services. See the [Compose setup guide](docker/compose/README.md) for configuration and startup instructions.
 For Kubernetes, see the [Helm deployment guide](kubernetes/helm/README.md).
+For automated device reservations, see the [STF coordinator guide](doc/coordinator.md).
 
 You should now be ready to [build](#building) or [run](#running) STF.
 
@@ -164,7 +166,7 @@ docker build -t stf:local .
 docker run --rm stf:local
 ```
 
-The Dockerfile supports `linux/amd64` and `linux/arm64`. Build tools stay in separate stages. The runtime contains Node.js, production dependencies, GraphicsMagick and a headless Java runtime. STF runs as an unprivileged user with read-only access to the application files in `/app`. Dependency installation is cached independently of application sources. A root `package-lock.json` is included when present. The bundled AAB-to-APK tool requires amd64.
+The Dockerfile supports `linux/amd64` and `linux/arm64`. Build tools stay in separate stages. The runtime contains Node.js, production dependencies, GraphicsMagick and a headless Java runtime. STF runs as an unprivileged user with read-only access to the application files in `/app`. Dependency installation is cached independently of application sources. It runs `npm ci`, so the image gets the versions recorded in `package-lock.json`; a source tree without that file falls back to `npm install`. The bundled AAB-to-APK tool requires amd64.
 
 For custom health checks inside STF containers, replace `wget` with a Node.js probe like the one in [Docker Compose](docker-compose.yaml). Derived images that use `npm` or compile native modules should do so in a build stage and copy the resulting files into the runtime image. To refresh Ubuntu packages in a local build, pass `--no-cache-filter runtime-base` to `docker buildx build`.
 
@@ -183,8 +185,10 @@ After you've got all the [requirements](#requirements) installed, it's time to f
 First, fetch all NPM modules:
 
 ```bash
-npm install
+npm ci
 ```
+
+`npm ci` installs exactly the versions recorded in `package-lock.json`, as CI and the Docker image do. `npm install` works as well; it also updates `package-lock.json` when `package.json` asks for something the lockfile does not have.
 
 Then compile the TypeScript sources in `lib/`, which `bin/stf` runs from:
 
@@ -261,7 +265,7 @@ stf local --public-ip <your_internal_network_ip_here>
 
 ## Updating
 
-To update your development version, simply pull the repo and run `npm install` and `node build.mts compile` again. You may occasionally have to remove the whole `node_modules` folder to prevent NPM from complaining about version mismatches.
+To update your development version, simply pull the repo and run `npm ci` and `node build.mts compile` again. `npm ci` replaces `node_modules` with the versions in `package-lock.json`, so leftovers from an older checkout do not linger.
 
 ## FAQ
 
@@ -534,7 +538,7 @@ DeviceFarmer team have no access to OpenSTF donations collected using [Open Coll
 
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](LICENSE) and [NOTICE](NOTICE). NOTICE also covers the browser icons in `res/common/browser-icons/`.
 
 Copyright © 2017 The OpenSTF Project. All Rights Reserved.
 

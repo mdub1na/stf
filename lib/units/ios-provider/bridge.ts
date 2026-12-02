@@ -2,12 +2,17 @@ import wire from '../../wire/index.js'
 import wireutil from '../../wire/util.js'
 import wirerouter from '../../wire/router.js'
 import grouputil from '../../util/grouputil.js'
-import {AutomationLease} from '../../util/automation-lease.js'
+import {
+  AutomationLease, iosAutomationCaptureTimeoutMs, iosScreenLifecycleCaptureTimeoutMs
+, isAutomationLeaseTimeout
+} from '../../util/automation-lease.js'
 import {randomUUID} from 'node:crypto'
 import {TouchGesture} from '../../wire/touch-gesture.js'
 import type {IosDeviceState, PrototypeClient} from './client.js'
 import type {IosOwner} from './access.js'
 import {findCatalogDevice} from '../../util/device-catalog.js'
+import {iosMajorVersion} from '../../util/ios-device-status.js'
+import {CoreDeviceInput} from './coredevice-input.js'
 
 export interface BridgeOptions {
   serial: string
@@ -16,27 +21,51 @@ export interface BridgeOptions {
   screenUrl: string
   storageUrl: string
   groupTimeout: number
+  autoScreenSleep?: boolean
 }
 
 interface Point {x: number, y: number}
+
+const touchSequenceSize = 100
+const screenSleepDelayMs = 30000
+const screenLockRetryDelayMs = 60000
+const screenLockMaxAttempts = 3
+const screenLockRequestTimeoutMs = 50000
+
+class ScreenWakeError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), {cause})
+  }
+}
 
 export class IosBridge {
   readonly channel: string
   readonly solo = wireutil.makePrivateChannel()
   owner: IosOwner | null = null
-  usage: string | null = null
+  private automated = false
   private state: IosDeviceState | null = null
   private identity: InstanceType<typeof wire.DeviceIdentityMessage> | null = null
   private registered = false
   private epoch = 0
   private activity = 0
   private timeout: number
-  private readonly automationLease = new AutomationLease(() => this.leave('automatic_timeout'))
+  private readonly automationLease = new AutomationLease(() => {
+    this.leave('automatic_timeout').catch(this.report)
+  })
   private automationLeaseId: string | null = null
+  private appiumHandoff: string | null = null
+  private reservationQueue = Promise.resolve()
+  private sleepOnRelease = false
+  private sleepAt: number | null = null
+  private lockAttempts = 0
+  private idleLockAbort: AbortController | null = null
+  private wakeRequired = true
   private queue = Promise.resolve()
-  private touch: {from: Point, to: Point, started: number} | null = null
-  private multitouch = false
+  private touch: {sessionId: string, position: Point, pendingSeq: number | null} | null = null
+  private wdaTouch: {from: Point, to: Point, started: number} | null = null
+  private touchRejected = false
   private readonly gestures: TouchGesture
+  private readonly nativeInput: CoreDeviceInput
   private lease = randomUUID()
   private installId: string | null = null
   private lastObservation: IosDeviceState | null = null
@@ -51,6 +80,7 @@ export class IosBridge {
   , private readonly disconnect: () => void
   , private readonly report: (error: unknown) => void
   ) {
+    this.nativeInput = new CoreDeviceInput(client)
     this.gestures = new TouchGesture(() => this.resetTouch(), {
       report: error => this.report(error), onFinish: () => this.resetTouch()
     })
@@ -61,6 +91,9 @@ export class IosBridge {
       .on(wire.DeviceRegisteredMessage, (_channel, message) => {
         if (message.serial === options.serial && this.identity && !this.registered) {
           this.registered = true
+          if (options.autoScreenSleep && !this.owner && this.sleepAt === null) {
+            this.scheduleIdleLock()
+          }
           this.broadcast(new wire.DeviceReadyMessage(options.serial, this.channel))
         }
       })
@@ -70,28 +103,36 @@ export class IosBridge {
         }
       })
       .on(wire.GroupMessage, (channel, message) => {
+        const managed = message.usage === 'automation' && Boolean(message.leaseId) &&
+          channel !== this.channel
+        const captureTimeout = message.screenLifecycle ? iosScreenLifecycleCaptureTimeoutMs :
+          iosAutomationCaptureTimeoutMs
+        // Count time spent behind an idle lock against the caller's capture deadline.
+        const deadline = options.autoScreenSleep && message.usage === 'automation' ?
+          AbortSignal.timeout(captureTimeout - 2000) : undefined
         this.transaction(String(channel), async() => {
-          if (!this.registered) {
-            throw new Error('Device not ready')
-          }
           await grouputil.match({serial: options.serial}, message.requirements)
-          this.join(message.owner, message.timeout, message.usage, message.leaseId)
-          return {owner: this.owner}
-        })
+          this.idleLockAbort?.abort()
+          return this.changeReservation(async() => {
+            await this.join(message.owner, message.timeout, message.usage, message.leaseId,
+              message.screenLifecycle, deadline)
+            return {owner: this.owner}
+          })
+        }, managed)
       })
       .on(wire.AutomationLeaseMessage, (channel, message) => {
         this.transaction(String(channel), async() => {
-          if (message.serial !== options.serial || !this.owner || !this.registered) {
+          if (message.serial !== options.serial || this.owner?.email !== message.owner.email ||
+              !this.registered || this.automationLeaseId !== message.leaseId) {
             throw new Error('Stale automation lease')
           }
-          this.automationLease.assertCurrent(message.owner.email, message.leaseId)
           if (message.action === 'renew') {
             return {expiresAt: this.automationLease.renew(
               message.owner.email, message.leaseId, message.timeout || 0
             )}
           }
           if (message.action === 'release') {
-            this.leave('automation_release')
+            await this.leave('automation_release')
             return null
           }
           throw new Error('Invalid automation lease action')
@@ -99,65 +140,103 @@ export class IosBridge {
       })
       .on(wire.AutoGroupMessage, (_channel, message) => {
         if (this.registered && !this.owner) {
-          this.join(message.owner)
+          this.idleLockAbort?.abort()
+          this.changeReservation(() => this.join(
+            message.owner, message.timeout, message.usage
+          )).catch(this.report)
         }
       })
       .on(wire.UngroupMessage, (channel, message) => {
         this.transaction(String(channel), async() => {
           await grouputil.match({serial: options.serial}, message.requirements)
+          if (this.automationLeaseId) {
+            throw new Error('Device has a coordinator lease')
+          }
           if (message.reservationId && message.reservationId !== this.owner?.reservationId) {
             throw new Error('Device session changed')
           }
-          this.leave('ungroup_request')
+          await this.leave('ungroup_request')
         })
       })
       .on(wire.TouchDownMessage, (_channel, message) => {
+        const sessionId = message.screenSessionId
+        if (!this.isActiveScreen(sessionId)) {
+          return
+        }
         const arrived = performance.now()
         this.gestures.push(message.seq, () => {
-          if (message.contact !== 0 || this.touch) {
-            this.multitouch = true
-            this.touch = null
+          if (!this.isActiveScreen(sessionId)) {
+            return
           }
-          else if (!this.multitouch && this.point(message)) {
-            this.touch = {from: message, to: message, started: arrived}
+          if (message.contact !== 0 || this.touch || this.wdaTouch) {
+            this.rejectTouch()
+          }
+          else if (!this.touchRejected && this.point(message)) {
+            if (sessionId === null) {
+              const point = {x: message.x, y: message.y}
+              this.wdaTouch = {from: point, to: point, started: arrived}
+            }
+            else {
+              // A batch may include a second contact before its first Commit.
+              this.touch = {sessionId, position: message
+                , pendingSeq: (message.seq + 1) % touchSequenceSize}
+            }
           }
         }, message.gestureId, message.reservationId, {type: 'down', contact: message.contact})
       })
       .on(wire.TouchMoveMessage, (_channel, message) => {
+        const sessionId = message.screenSessionId
+        if (!this.isActiveScreen(sessionId)) {
+          return
+        }
         this.gestures.push(message.seq, () => {
-          if (this.touch && message.contact === 0 && this.point(message)) {
-            this.touch.to = message
+          if (sessionId === null) {
+            if (this.wdaTouch && message.contact === 0 && this.point(message)) {
+              this.wdaTouch.to = {x: message.x, y: message.y}
+            }
+            return
+          }
+          const touch = this.touch
+          if (touch?.sessionId === sessionId &&
+              message.contact === 0 && this.point(message)) {
+            if (touch.pendingSeq === null) {
+              touch.position = message
+              this.nativeInput.send(sessionId, 'move', message)
+            }
+            else if (touch.pendingSeq === message.seq) {
+              touch.position = message
+              touch.pendingSeq = (message.seq + 1) % touchSequenceSize
+            }
+            else {
+              this.rejectTouch()
+            }
           }
         }, message.gestureId, message.reservationId, {type: 'move', contact: message.contact})
       })
       .on(wire.TouchUpMessage, (_channel, message) => {
+        const sessionId = message.screenSessionId
+        if (!this.isActiveScreen(sessionId)) {
+          return
+        }
         const arrived = performance.now()
         this.gestures.push(message.seq, () => {
-          const touch = this.touch
-          this.touch = null
-          if (touch && message.contact === 0 && !this.multitouch) {
-            const distance = Math.hypot(touch.to.x - touch.from.x, touch.to.y - touch.from.y)
-            if (distance < 0.005) {
-              this.command('/tap', touch.to)
-            }
-            else if (arrived < touch.started) {
-              // Up-before-Down arrival cannot recover the hold time. Dropping the
-              // swipe avoids turning an unknown duration into a fast fling.
-              this.report(new Error('Touch swipe duration is unknown; retry the gesture'))
-            }
-            else {
-              this.command('/swipe', {
-                from: touch.from, to: touch.to
-              , durationMs: Math.max(50, Math.min(5000, Math.round(arrived - touch.started)))
-              })
-            }
+          if (sessionId === null && message.contact === 0) {
+            this.finishWdaTouch(arrived)
+          }
+          else if (this.touch?.sessionId === sessionId && message.contact === 0) {
+            this.resetTouch()
           }
         }, message.gestureId, message.reservationId, {type: 'up', contact: message.contact})
       })
       .on(wire.GestureStartMessage, (_channel, message) => {
-        this.gestures.start(message.seq, message.gestureId, message.reservationId)
+        if (this.isActiveScreen(message.screenSessionId)) {
+          this.gestures.start(message.seq, message.gestureId, message.reservationId)
+        }
       })
       .on(wire.TouchResetMessage, (_channel, message) => {
+        if (!this.isActiveScreen(message.screenSessionId)) {
+          return
+        }
         if (message.gestureId && message.cancel !== false) {
           this.gestures.clear(message.gestureId, message.reservationId,
             message.cancelThrough === true)
@@ -168,11 +247,28 @@ export class IosBridge {
         }
       })
       .on(wire.TouchCommitMessage, (_channel, message) => {
-        this.gestures.push(message.seq, () => {}, message.gestureId, message.reservationId,
-          {type: 'commit'})
+        const sessionId = message.screenSessionId
+        if (!this.isActiveScreen(sessionId)) {
+          return
+        }
+        this.gestures.push(message.seq, () => {
+          const touch = this.touch
+          if (touch?.sessionId === sessionId && touch.pendingSeq !== null) {
+            if (touch.pendingSeq === message.seq) {
+              touch.pendingSeq = null
+              this.nativeInput.send(sessionId, 'down', touch.position)
+            }
+            else {
+              // A recovered gap in the first batch may have hidden another contact.
+              this.rejectTouch()
+            }
+          }
+        }, message.gestureId, message.reservationId, {type: 'commit'})
       })
       .on(wire.GestureStopMessage, (_channel, message) => {
-        this.gestures.stop(message.seq, message.gestureId, message.reservationId)
+        if (this.isActiveScreen(message.screenSessionId)) {
+          this.gestures.stop(message.seq, message.gestureId, message.reservationId)
+        }
       })
       .on(wire.TypeMessage, (_channel, message) => this.command('/text', {text: message.text}))
       .on(wire.PasteMessage, (channel, message) => {
@@ -210,12 +306,20 @@ export class IosBridge {
         }))
       })
       .on(wire.IosUnlockMessage, channel => {
-        this.transaction(String(channel), () => this.enqueue(this.epoch, async signal =>
-          (await this.ownedRequest('/unlock', {}, signal)).json(), true))
+        this.transaction(String(channel), () => this.enqueue(this.epoch, async signal => {
+          const result = await (await this.ownedRequest('/unlock', {}, signal)).json() as {
+            locked: boolean
+          }
+          signal.throwIfAborted()
+          this.wakeRequired = result.locked !== false
+          return result
+        }, true))
       })
       .on(wire.IosLockMessage, channel => {
-        this.transaction(String(channel), () => this.enqueue(this.epoch, async signal =>
-          (await this.ownedRequest('/lock', {}, signal, 60000)).json(), true))
+        this.transaction(String(channel), () => this.enqueue(this.epoch, async signal => {
+          this.wakeRequired = true
+          return (await this.ownedRequest('/lock', {}, signal, 60000)).json()
+        }, true))
       })
       .on(wire.IosPowerMessage, (channel, message) => {
         this.transaction(String(channel), () => this.enqueue(this.epoch, async signal => {
@@ -259,6 +363,10 @@ export class IosBridge {
     return [point.x, point.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1)
   }
 
+  private isActiveScreen(sessionId: string | null) {
+    return sessionId === null ? this.screenMode() === 'wda' : sessionId === this.nativeInput.active
+  }
+
   private installationCommand(channel: string, path: string, id?: string) {
     const epoch = this.epoch
     const lease = this.lease
@@ -274,8 +382,75 @@ export class IosBridge {
   }
 
   private resetTouch() {
+    const touch = this.touch
     this.touch = null
-    this.multitouch = false
+    this.wdaTouch = null
+    this.touchRejected = false
+    if (touch && touch.pendingSeq === null) {
+      this.nativeInput.send(touch.sessionId, 'up', touch.position)
+    }
+  }
+
+  private rejectTouch() {
+    this.resetTouch()
+    this.touchRejected = true
+  }
+
+  private finishWdaTouch(arrived: number) {
+    const touch = this.wdaTouch
+    this.wdaTouch = null
+    if (!touch || this.touchRejected || this.screenMode() !== 'wda') {
+      return
+    }
+    const {from, to, started} = touch
+    const tap = Math.hypot(to.x - from.x, to.y - from.y) < 0.005
+    if (!tap && arrived < started) {
+      // Reordering cannot recover a hold time when Up arrived before Down.
+      this.report(new Error('Touch swipe duration is unknown; retry the gesture'))
+      return
+    }
+    this.enqueue(this.epoch, async signal => {
+      if (this.screenMode() === 'wda') {
+        const body = tap ? to : {from, to
+          , durationMs: Math.max(50, Math.min(5000, Math.round(arrived - started)))}
+        await this.ownedRequest(tap ? '/tap' : '/swipe', body, signal)
+      }
+    }, true).catch(this.report)
+  }
+
+  screenMode(): 'control' | 'wda' | 'automation' | 'unsupported' | 'unavailable' {
+    if (this.automated) {
+      return 'automation'
+    }
+    const device = this.lastObservation
+    const major = iosMajorVersion(device?.info?.ProductVersion)
+    if (!device || major === null || (major >= 27 && !device.coreDevice)) {
+      return 'unsupported'
+    }
+    const legacy = major < 27
+    if (!this.owner || !this.registered || device.state !== 'ready' ||
+        (!legacy && device.ios?.locked !== false)) {
+      return 'unavailable'
+    }
+    return legacy ? 'wda' : 'control'
+  }
+
+  connectCoreDeviceInput(
+    sessionId: string, signal: AbortSignal, fail: (error: unknown) => void
+  ) {
+    if (this.screenMode() !== 'control' || signal.aborted || this.nativeInput.active) {
+      return undefined
+    }
+    const active = AbortSignal.any([signal, this.ownerAbort.signal])
+    this.gestures.clear()
+    const disconnect = this.nativeInput.connect(sessionId, active, fail)
+    return () => {
+      const current = this.nativeInput.active
+      disconnect()
+      if (current === null || current === sessionId) {
+        this.gestures.clear()
+      }
+    }
   }
 
   private key(key: string) {
@@ -290,7 +465,7 @@ export class IosBridge {
   private command(path: string, body: unknown, replyChannel?: string) {
     const operation = () => this.enqueue(this.epoch, async signal => {
       await this.ownedRequest(path, body, signal)
-    }, ['/tap', '/swipe', '/home', '/text'].includes(path))
+    }, path === '/home' || path === '/text')
     if (replyChannel) {
       this.transaction(replyChannel, operation)
     }
@@ -330,43 +505,193 @@ export class IosBridge {
     return result
   }
 
-  private transaction(channel: string, operation: () => Promise<unknown>) {
+  private transaction(channel: string, operation: () => Promise<unknown>, managedCapture = false) {
     const reply = wireutil.reply(this.options.serial)
     operation().then(
       body => this.send(channel, reply.okay('success', body))
-    , error => this.send(channel, reply.fail((error as Error).message))
+    , error => this.send(channel, reply.fail(managedCapture && error instanceof ScreenWakeError ?
+      'ios_screen_wake_failed' : (error as Error).message))
     )
   }
 
-  private join(
-    owner: IosOwner, timeout?: number | null, usage?: string | null, leaseId?: string | null
+  private changeReservation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.reservationQueue.then(operation)
+    this.reservationQueue = result.then(() => {}, () => {})
+    return result
+  }
+
+  private assertReadyForReservation(epoch: number, current: IosDeviceState) {
+    if (!this.registered || epoch !== this.epoch || this.owner ||
+        current.udid !== this.options.serial || current.state !== 'ready' ||
+        current.generation !== this.state?.generation ||
+        current.instance !== this.state?.instance) {
+      throw new Error('Device session changed')
+    }
+  }
+
+  private async wakeScreen(epoch: number, deadline?: AbortSignal) {
+    // Let aborted commands from the previous owner settle before checking the screen.
+    await this.queue
+    const timeout = AbortSignal.timeout(15000)
+    const signal = deadline ? AbortSignal.any([timeout, deadline]) : timeout
+    const current = await this.client.device(signal)
+    this.assertReadyForReservation(epoch, current)
+    if (this.wakeRequired || current.ios?.locked !== false) {
+      const response = await this.client.request('/unlock', {}, signal)
+      const result = await response.json() as {locked?: boolean}
+      if (result.locked !== false) {
+        throw new Error('iPhone requires a physical unlock')
+      }
+      this.assertReadyForReservation(epoch, await this.client.device(signal))
+      this.wakeRequired = false
+    }
+  }
+
+  private scheduleIdleLock() {
+    this.lockAttempts = 0
+    this.sleepAt = Date.now() + screenSleepDelayMs
+  }
+
+  private sleepIfIdle() {
+    if (this.sleepAt === null || Date.now() < this.sleepAt || this.idleLockAbort) {
+      return
+    }
+    const epoch = this.epoch
+    const controller = new AbortController()
+    this.idleLockAbort = controller
+    // Keep polling and sending heartbeats while the lock operation holds the reservation queue.
+    this.changeReservation(async() => {
+      let locked = false
+      try {
+        if (controller.signal.aborted || !this.registered || this.owner || this.appiumHandoff ||
+            epoch !== this.epoch) {
+          return
+        }
+        const checkSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+        this.assertReadyForReservation(epoch, await this.client.device(checkSignal))
+        // The phone may have locked even if the response is lost.
+        this.wakeRequired = true
+        const lockSignal = AbortSignal.any([controller.signal,
+          AbortSignal.timeout(screenLockRequestTimeoutMs)])
+        const response = await this.client.request('/lock', {}, lockSignal)
+        const result = await response.json() as {locked?: boolean}
+        if (result.locked !== true) {
+          throw new Error('iPhone screen did not lock')
+        }
+        locked = true
+      }
+      finally {
+        if (!controller.signal.aborted && epoch === this.epoch && !this.appiumHandoff) {
+          this.lockAttempts = locked ? 0 : this.lockAttempts + 1
+          this.sleepAt = locked || this.lockAttempts >= screenLockMaxAttempts ? null :
+            Date.now() + screenLockRetryDelayMs
+        }
+        this.idleLockAbort = null
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        this.report(error)
+      }
+    })
+  }
+
+  private async setAppiumMode(active: boolean, lease: string, deadline?: AbortSignal) {
+    const timeout = AbortSignal.timeout(35000)
+    const signal = deadline ? AbortSignal.any([timeout, deadline]) : timeout
+    const response = await this.client.request('/automation', {active, lease}, signal)
+    await response.body?.cancel()
+    if (!active && this.appiumHandoff === lease) {
+      this.appiumHandoff = null
+    }
+  }
+
+  private async join(
+    owner: IosOwner, timeout?: number | null, usage?: string | null, leaseId?: string | null,
+    screenLifecycle?: boolean | null, deadline?: AbortSignal
   ) {
+    deadline?.throwIfAborted()
+    if (!this.registered) {
+      throw new Error('Device not ready')
+    }
     if (this.owner && (this.owner.email !== owner.email || leaseId)) {
       throw new Error('Device already owned')
     }
     if (!this.owner) {
+      const epoch = this.epoch
+      const automated = usage === 'automation'
+      const automationLeaseId = automated ? leaseId || null : null
+      const leaseTimeout = timeout ?? this.options.groupTimeout * 1000
+      if (automationLeaseId && !isAutomationLeaseTimeout(leaseTimeout)) {
+        throw new Error('Invalid automation lease timeout')
+      }
+      if (this.appiumHandoff) {
+        await this.setAppiumMode(false, this.appiumHandoff, deadline)
+      }
+      if (this.options.autoScreenSleep) {
+        try {
+          await this.wakeScreen(epoch, deadline)
+        }
+        catch (error) {
+          throw new ScreenWakeError(error)
+        }
+      }
+      const reservationId = randomUUID()
+      if (automated) {
+        this.appiumHandoff = reservationId
+        await this.setAppiumMode(true, reservationId, deadline)
+      }
+      deadline?.throwIfAborted()
+      if (!this.registered || this.epoch !== epoch) {
+        if (automated) {
+          await this.setAppiumMode(false, reservationId)
+        }
+        throw new Error('Device session changed')
+      }
+      if (automationLeaseId) {
+        this.automationLease.start(owner.email, automationLeaseId, leaseTimeout)
+      }
+      this.automationLeaseId = automationLeaseId
       this.ownerAbort = new AbortController()
-      this.owner = {...owner, reservationId: randomUUID()}
-      this.usage = usage || null
+      this.owner = {...owner, reservationId}
+      this.sleepAt = null
+      this.lockAttempts = 0
+      this.automated = automated
+      // An unmarked automation capture may be holding the device for WDA maintenance.
+      this.sleepOnRelease = Boolean(this.options.autoScreenSleep && (!automated || screenLifecycle))
       this.gestures.setOwner(this.owner.reservationId!)
       this.lease = randomUUID()
       this.epoch++
       // GroupMessage/API timeouts are milliseconds; the CLI fallback is seconds.
       this.timeout = Math.min(3600, Math.max(10,
         timeout ? timeout / 1000 : this.options.groupTimeout))
-      this.automationLeaseId = usage === 'automation' ? leaseId || null : null
-      if (this.automationLeaseId) {
-        this.automationLease.start(owner.email, this.automationLeaseId,
-          timeout || this.options.groupTimeout * 1000)
-      }
-      this.broadcast(new wire.JoinGroupMessage(this.options.serial, this.owner, usage, leaseId))
+      this.broadcast(new wire.JoinGroupMessage(
+        this.options.serial, this.owner, usage, leaseId, timeout || null
+      ))
     }
     this.keepalive()
   }
 
-  leave(reason: string) {
+  async leave(reason: string): Promise<void> {
+    const owner = this.owner
+    if (reason !== 'device_absent' && owner?.reservationId && this.automationLeaseId) {
+      await this.changeReservation(async() => {
+        if (this.owner === owner) {
+          // Keep the reservation fenced until the runtime hands WDA back.
+          await this.setAppiumMode(false, owner.reservationId!)
+          if (this.owner === owner) {
+            this.leaveNow(reason)
+          }
+        }
+      })
+      return
+    }
+    await this.leaveNow(reason)
+  }
+
+  private leaveNow(reason: string) {
     this.ownerAbort.abort()
     const owner = this.owner
+    const automationLeaseId = reason === 'device_absent' ? null : this.automationLeaseId
     const id = this.installId
     const lease = this.lease
     this.installId = null
@@ -376,12 +701,27 @@ export class IosBridge {
     this.automationLease.clear()
     this.automationLeaseId = null
     this.owner = null
-    this.usage = null
+    this.automated = false
+    if (owner && this.sleepOnRelease && reason !== 'device_absent') {
+      this.scheduleIdleLock()
+    }
+    this.sleepOnRelease = false
     this.epoch++
     this.gestures.setOwner(null)
     this.disconnect()
+    if (owner?.reservationId && this.appiumHandoff === owner.reservationId &&
+        reason !== 'device_absent') {
+      return this.changeReservation(async() => {
+        await this.setAppiumMode(false, owner.reservationId!).catch(this.report)
+        this.broadcast(new wire.LeaveGroupMessage(
+          this.options.serial, owner, reason, automationLeaseId
+        ))
+      })
+    }
     if (owner) {
-      this.broadcast(new wire.LeaveGroupMessage(this.options.serial, owner, reason))
+      this.broadcast(new wire.LeaveGroupMessage(
+        this.options.serial, owner, reason, automationLeaseId
+      ))
     }
   }
 
@@ -444,6 +784,15 @@ export class IosBridge {
       if (this.state?.generation !== state.generation || this.state?.instance !== state.instance) {
         this.absent()
       }
+      const orphanedHandoff = state.automationLease || this.appiumHandoff
+      if (orphanedHandoff && !this.owner) {
+        await this.changeReservation(async() => {
+          if (!this.owner) {
+            await this.setAppiumMode(false, orphanedHandoff)
+          }
+        })
+        return
+      }
       if (!this.identity) {
         const image = Buffer.from(await (await this.client.request('/screenshot')).arrayBuffer())
         if (image.length < 24 || image.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
@@ -459,7 +808,7 @@ export class IosBridge {
         , marketName: this.options.marketName || catalog?.name || model
         , display: new wire.DeviceDisplayMessage({
             id: 0, width: image.readUInt32BE(16), height: image.readUInt32BE(20), rotation: 0
-          , xdpi: 0, ydpi: 0, fps: 10, density: 1, secure: true, url: this.options.screenUrl
+          , xdpi: 0, ydpi: 0, fps: 0, density: 1, secure: true, url: this.options.screenUrl
           })
         , phone: new wire.DevicePhoneMessage({})
         })
@@ -475,9 +824,10 @@ export class IosBridge {
         this.broadcast(new wire.DeviceHeartbeatMessage(this.options.serial))
       }
       this.publishHealth(state)
+      this.sleepIfIdle()
       if (this.owner && !this.automationLeaseId &&
           Date.now() - this.activity > this.timeout * 1000) {
-        this.leave('automatic_timeout')
+        await this.leave('automatic_timeout')
       }
       if (this.owner && this.installId) {
         const epoch = this.epoch
@@ -508,19 +858,26 @@ export class IosBridge {
     if (!state.ios) {
       return
     }
-    const value = JSON.stringify(state.ios)
-    const {updatedAt: _updatedAt, ...health} = state.ios
+    const screenLockFailed = state.state === 'ready' && state.ios.locked !== true &&
+      this.lockAttempts >= screenLockMaxAttempts
+    const status = screenLockFailed ? {...state.ios, reason: 'screen_lock_failed'} : state.ios
+    const {updatedAt: _updatedAt, ...health} = status
     const comparable = JSON.stringify(health)
     if (comparable !== this.lastHealth) {
       this.broadcast(new wire.DevicePropertiesMessage(this.options.serial, [
-        new wire.DeviceProperty('stf.ios.status', value)
+        new wire.DeviceProperty('stf.ios.status', JSON.stringify(status))
       ]))
       this.lastHealth = comparable
     }
   }
 
   absent() {
-    this.leave('device_absent')
+    this.sleepAt = null
+    this.lockAttempts = 0
+    this.idleLockAbort?.abort()
+    // WDA can report an unlocked cached state after restarting on an asleep iPhone.
+    this.wakeRequired = true
+    this.leaveNow('device_absent')
     if (this.identity) {
       this.broadcast(new wire.DeviceAbsentMessage(this.options.serial))
     }

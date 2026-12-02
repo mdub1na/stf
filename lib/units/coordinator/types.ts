@@ -15,6 +15,7 @@ export interface CoordinatorOptions {
   appiumGridUrl: string
   stateFile: string
   adbPoolsFile: string
+  projectTokensFile?: string
   leaseTtlSeconds: number
   heartbeatIntervalSeconds: number
   pollIntervalSeconds: number
@@ -30,6 +31,7 @@ export type LeaseState = 'allocating' | 'active' | 'cleaning' |
 
 export interface AllocationInput {
   runId: string
+  runner?: 'appium'
   platform: Platform
   serial?: string
   model?: string
@@ -40,6 +42,7 @@ export interface AllocationInput {
 
 export interface AllocationRequest {
   id: string
+  projectId?: string
   key: string
   fingerprint: string
   input: AllocationInput
@@ -50,6 +53,18 @@ export interface AllocationRequest {
   error?: string
 }
 
+export interface WdaProfile {
+  profile: 'valid' | 'expiring' | 'expired' | 'missing' | 'unknown' | 'ambiguous'
+  expiresAt: string | null
+  checkedAt: string | null
+}
+
+export interface DeviceMaintenance {
+  id: string
+  serial: string
+  createdAt: number
+}
+
 export interface FarmDevice {
   serial: string
   model: string
@@ -58,17 +73,39 @@ export interface FarmDevice {
   provider: string
   present: boolean
   ready: boolean
+  status: number
   using?: boolean
   claimed?: boolean
   owner?: {email: string} | null
   usage?: string | null
   automationLeaseId?: string | null
+  ios?: {wda: WdaProfile}
+}
+
+export interface CaptureReconciliationInput {
+  serial: string
+  captureTransportRetired: true
+  reason: string
+  actor: 'operator'
+  projectId: string
+}
+
+export interface CaptureReconciliationAudit {
+  at: number
+  previousError: string
+  mode: 'unowned-capture'
+  captureTransportRetired: true
+  reason: string
+  actor: 'operator'
+  projectId: string
 }
 
 export interface Lease {
   id: string
+  projectId?: string
   requestId: string
   runId: string
+  runner?: 'appium'
   state: LeaseState
   device: FarmDevice
   capabilities: Record<string, unknown>
@@ -76,18 +113,21 @@ export interface Lease {
   deadlineAt: number
   createdAt: number
   sessionId?: string
+  appiumNodeId?: string
   creatingSession?: boolean
   commandInFlight?: boolean
   captureUncertain?: boolean
   captureConfirmed?: boolean
+  captureReconciliation?: CaptureReconciliationAudit
   finishState?: 'released' | 'expired'
   error?: string
 }
 
 export interface CoordinatorState {
-  version: 1
+  version: 2
   requests: AllocationRequest[]
   leases: Lease[]
+  maintenance: DeviceMaintenance[]
 }
 
 export interface GridSlot {
@@ -109,8 +149,8 @@ export interface UpstreamResponse {
 export interface FarmBackend {
   identity(): Promise<{email: string}>
   devices(): Promise<FarmDevice[]>
-  grid(): Promise<GridStatus>
-  capture(serial: string, leaseId: string, timeout: number): Promise<void>
+  grid(options?: {allowBusy?: boolean}): Promise<GridStatus>
+  capture(serial: string, leaseId: string, timeout: number, platform: Platform): Promise<void>
   renew(serial: string, leaseId: string, timeout: number): Promise<void>
   release(serial: string, leaseId: string): Promise<void>
   webdriver(method: string, path: string, body?: unknown): Promise<UpstreamResponse>

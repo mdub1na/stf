@@ -1,4 +1,6 @@
-import {decodeIosDeviceStatus, type IosDeviceStatus} from '../../lib/util/ios-device-status.ts'
+import {
+  decodeIosDeviceStatus, wdaProfileExpiryState, type IosDeviceStatus
+} from '../../lib/util/ios-device-status.ts'
 import type {RuntimeOptions} from './runtime.mts'
 import {runJson} from './process.mts'
 import fs from 'node:fs/promises'
@@ -10,12 +12,23 @@ export function profileStatus(
   if (!Array.isArray(profiles)) {
     return {profile: 'unknown', expiresAt: null}
   }
-  const matching = profiles.filter(p => {
+  const covers = (p: any) => p.ProvisionsAllDevices === true ||
+    (Array.isArray(p.ProvisionedDevices) && p.ProvisionedDevices.includes(udid))
+  const appId = (p: any) => {
     const id = p?.Entitlements?.['application-identifier']
-    return typeof id === 'string' && id.slice(id.indexOf('.') + 1) === bundleId &&
-      (p.ProvisionsAllDevices === true ||
-        (Array.isArray(p.ProvisionedDevices) && p.ProvisionedDevices.includes(udid)))
+    return typeof id === 'string' ? id.slice(id.indexOf('.') + 1) : null
+  }
+  // An explicit App ID wins. Xcode's automatic signing falls back to a wildcard profile
+  // ("TEAM.*" or "TEAM.prefix.*"), which only signs the runner when no explicit one matches, and
+  // then the most specific wildcard. Equally specific ones from different teams stay ambiguous:
+  // nothing here tells which team signed the runner.
+  const exact = profiles.filter(p => appId(p) === bundleId && covers(p))
+  const wildcards = profiles.filter(p => {
+    const id = appId(p)
+    return id !== null && id.endsWith('*') && bundleId.startsWith(id.slice(0, -1)) && covers(p)
   })
+  const longest = Math.max(0, ...wildcards.map(p => appId(p)!.length))
+  const matching = exact.length ? exact : wildcards.filter(p => appId(p)!.length === longest)
   const dates = matching.map(p => {
     const value = p.ExpirationDate
     return typeof value === 'string' ? Date.parse(/[Zz]|[+-]\d\d:\d\d$/.test(value) ?
@@ -29,16 +42,7 @@ export function profileStatus(
   }
   // Multiple matching profiles do not identify which one signed the installed app.
   const expires = Math.min(...dates)
-  let profile: IosDeviceStatus['wda']['profile'] = 'valid'
-  if (matching.length > 1) {
-    profile = 'ambiguous'
-  }
-  else if (expires <= now) {
-    profile = 'expired'
-  }
-  else if (expires - now <= 48 * 3600000) {
-    profile = 'expiring'
-  }
+  const profile = matching.length > 1 ? 'ambiguous' : wdaProfileExpiryState(expires, now)
   return {profile, expiresAt: new Date(expires).toISOString()}
 }
 
@@ -91,14 +95,7 @@ export class Telemetry {
   private clock() {
     const wda = this.status.wda
     if (wda.expiresAt && ['valid', 'expiring', 'expired'].includes(wda.profile)) {
-      const remaining = Date.parse(wda.expiresAt) - Date.now()
-      wda.profile = 'valid'
-      if (remaining <= 48 * 3600000) {
-        wda.profile = 'expiring'
-      }
-      if (remaining <= 0) {
-        wda.profile = 'expired'
-      }
+      wda.profile = wdaProfileExpiryState(Date.parse(wda.expiresAt))
     }
   }
 

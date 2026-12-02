@@ -501,6 +501,7 @@ var pbjs5Decodings: Sample[] = [
     , pressure: null
     , gestureId: null
     , reservationId: null
+    , screenSessionId: null
     }
   }
 , {
@@ -616,6 +617,7 @@ describe('wire protobuf', function() {
       , pressure: null
       , gestureId: null
       , reservationId: null
+      , screenSessionId: null
       })
     })
 
@@ -731,17 +733,30 @@ describe('wire protobuf', function() {
     it('should preserve the coordinator fence through capture and join', function() {
       const owner = new wire.OwnerMessage('runner@example.test', 'Runner', 'runner-group')
       const capture = wire.GroupMessage.decode(new wire.GroupMessage(
-        owner, 420000, [], 'automation', 'lease-test'
+        owner, 420000, [], 'automation', 'lease-test', true
       ).encodeNB())
       expect(capture.leaseId).to.equal('lease-test')
+      expect(capture.screenLifecycle).to.equal(true)
       expect(capture.timeout).to.equal(420000)
       expect(capture.owner.email).to.equal(owner.email)
+      const legacyCapture = wire.GroupMessage.decode(new wire.GroupMessage(
+        owner, 420000, [], 'automation', 'lease-test'
+      ).encodeNB())
+      expect(legacyCapture.screenLifecycle).to.equal(null)
       const join = wire.JoinGroupMessage.decode(new wire.JoinGroupMessage(
         'test-device', owner, 'automation', capture.leaseId
       ).encodeNB())
       expect(join.leaseId).to.equal('lease-test')
       expect(join.serial).to.equal('test-device')
       expect(join.usage).to.equal('automation')
+      const leave = wire.LeaveGroupMessage.decode(new wire.LeaveGroupMessage(
+        'test-device', owner, 'automation_release', capture.leaseId
+      ).encodeNB())
+      expect(leave.leaseId).to.equal('lease-test')
+      const legacyLeave = wire.LeaveGroupMessage.decode(new wire.LeaveGroupMessage(
+        'test-device', owner, 'device_absent'
+      ).encodeNB())
+      expect(legacyLeave.leaseId).to.equal(null)
     })
 
     it('should round-trip lease operations without changing existing message codes', function() {
@@ -764,11 +779,12 @@ describe('wire protobuf', function() {
   })
 
   describe('enum values', function() {
-    it('should preserve legacy MessageType values and add iOS and lease messages', function() {
+    it('should preserve legacy MessageType values and add new messages', function() {
       expect(wire.MessageType).to.eql({...pbjs5MessageType
         , IosInstallStatusMessage: 97, IosInstallCancelMessage: 98
         , IosShakeMessage: 99, IosUnlockMessage: 100
-        , IosLockMessage: 101, IosPowerMessage: 102, AutomationLeaseMessage: 1300})
+        , IosLockMessage: 101, IosPowerMessage: 102
+        , FoldablePostureMessage: 104, AutomationLeaseMessage: 1300})
     })
 
     it('should keep the DeviceStatus values protobufjs 5 exposed', function() {
@@ -814,7 +830,7 @@ describe('wire protobuf', function() {
     })
 
     it('round-trips provider gesture identity without changing legacy message codes', function() {
-      const scope = {gestureId: 'source:1', reservationId: 'reservation'}
+      const scope = {gestureId: 'source:1', reservationId: 'reservation', screenSessionId: 'screen'}
       const messages = [
         new wire.GestureStartMessage({seq: 0, ...scope})
       , new wire.TouchDownMessage({seq: 1, contact: 0, x: 0.5, y: 0.5, ...scope})
@@ -831,6 +847,7 @@ describe('wire protobuf', function() {
         const decoded = types[index]!.decode(message.encodeNB())
         expect(decoded.gestureId).to.equal(scope.gestureId)
         expect(decoded.reservationId).to.equal(scope.reservationId)
+        expect(decoded.screenSessionId).to.equal(scope.screenSessionId)
       }
       expect(wire.TouchResetMessage.decode(messages[4]!.encodeNB()).cancel).to.equal(false)
     })
@@ -840,6 +857,7 @@ describe('wire protobuf', function() {
       expect(new wire.TouchResetMessage(2, 'old').encodeNB()).to.eql(legacy)
       expect(fields(wire.TouchResetMessage.decode(legacy))).to.eql({
         seq: 2, gestureId: 'old', cancel: null, reservationId: null, cancelThrough: null
+      , screenSessionId: null
       })
 
       const sequenced = Buffer.from('08021201671800220172', 'hex')
@@ -848,6 +866,7 @@ describe('wire protobuf', function() {
       }).encodeNB()).to.eql(sequenced)
       expect(fields(wire.TouchResetMessage.decode(sequenced))).to.eql({
         seq: 2, gestureId: 'g', cancel: false, reservationId: 'r', cancelThrough: null
+      , screenSessionId: null
       })
 
       const range = Buffer.from('080212016718012201722801', 'hex')
@@ -856,6 +875,7 @@ describe('wire protobuf', function() {
       }).encodeNB()).to.eql(range)
       expect(fields(wire.TouchResetMessage.decode(range))).to.eql({
         seq: 2, gestureId: 'g', cancel: true, reservationId: 'r', cancelThrough: true
+      , screenSessionId: null
       })
     })
 
@@ -951,6 +971,47 @@ describe('wire protobuf', function() {
         ])
       }
     )
+
+    it('should drop a message it cannot decode instead of throwing', function() {
+      var seen: unknown[] = []
+      var handler = wirerouter()
+        .on(wire.DeviceStatusMessage, function(channel, message) {
+          seen.push(message.status)
+        })
+        .handler()
+
+      // A DeviceStatusMessage with status 7, a value this version does not
+      // know, as a newer version could send it. protobufjs drops the unknown
+      // value of the required enum and the decoding fails.
+      var body = Buffer.concat([
+        Buffer.from('0a0173100719', 'hex')
+      , Buffer.alloc(8)
+      ])
+      var envelope = new wire.Envelope(wire.MessageType.DeviceStatusMessage, body).encodeNB()
+
+      expect(function() {
+        handler('chan', envelope)
+      }).to.not.throw()
+      expect(function() {
+        handler('chan', Buffer.from('not an envelope'))
+      }).to.not.throw()
+      expect(seen).to.eql([])
+
+      handler('chan', wireutil.envelope(new wire.DeviceStatusMessage('s', 3, 1)))
+      expect(seen).to.eql([3])
+    })
+
+    it('should still surface errors thrown by a listener', function() {
+      var handler = wirerouter()
+        .on(wire.TypeMessage, function() {
+          throw new Error('listener failed')
+        })
+        .handler()
+
+      expect(function() {
+        handler('chan', wireutil.envelope(new wire.TypeMessage('hello')))
+      }).to.throw('listener failed')
+    })
   })
 
   describe('STFService wire', function() {

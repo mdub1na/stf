@@ -80,6 +80,9 @@ It also provides much more complex patterns for retrieving and/or filtering data
 
 ### Devices
 
+See [Device states](device-states.md) for the meaning of the device fields, such as `present`,
+`status`, `ready`, `owner`, `using` and `claimed`.
+
 #### GET /devices
 
 List **all** STF devices (including disconnected or otherwise inaccessible devices).
@@ -247,10 +250,53 @@ clientWithPromise.then(function(api) {
 })
 ```
 
+#### GET /user/devices/{serial}
+
+Returns information about a specific device owned by the authenticated user.
+
+```bash
+GET /api/v1/user/devices/{serial}
+```
+
+Using cURL:
+
+```bash
+curl -H "Authorization: Bearer YOUR-TOKEN-HERE" https://stf.example.org/api/v1/user/devices/{serial}
+```
+
+Using Node.js:
+
+```js
+clientWithPromise.then(function(api) {
+  return api.user.getUserDeviceBySerial({serial: 'xxxx'})
+    .then(function(res) {
+      console.log(res.obj.device.serial)
+      // xxxx
+    })
+})
+.catch(function(err) {
+  console.log(err)
+})
+
+// OR
+clientWithPromise.then(function(api) {
+  return api.user.getUserDeviceBySerial({serial: 'xxxx', fields: 'serial,using,ready'})
+    .then(function(res) {
+      console.log(res.obj.device)
+      // { serial: 'xxxx', using: true, ready: true }
+    })
+})
+.catch(function(err) {
+  console.log(err)
+})
+```
+
 #### DELETE /user/devices/{serial}
 
 Releases a device owned by the authenticated user. Close the test session before
-releasing its reservation, including in cleanup after a failed test.
+releasing its reservation, including in cleanup after a failed test. Release
+coordinator-managed devices through the coordinator so it can verify transport
+and session cleanup.
 
 ```bash
 DELETE /api/v1/user/devices/{serial}
@@ -276,6 +322,35 @@ clientWithPromise.then(function(api) {
   console.log(err)
 })
 ```
+
+#### Automation leases
+
+Only configured STF service accounts can create or renew managed automation
+leases. Set `STF_API_AUTOMATION_LEASE_ACCOUNTS` on each API replica to a
+comma-separated list of exact account emails. An empty list disables managed
+capture and renewal. Requests without a `leaseId` use the existing reservation API.
+
+To create a managed lease, include a unique `leaseId` in
+`POST /api/v1/user/devices`. The response echoes that ID. Use the same account
+and lease ID for renewal and release. A former service account can release its
+existing lease after removal from the list. Each capture needs a new lease ID.
+
+| Method | STF API path | JSON body |
+| --- | --- | --- |
+| POST | `/api/v1/user/devices/{serial}/automation/renew` | `{"leaseId":"example-lease","timeout":180000}` |
+| POST | `/api/v1/user/devices/{serial}/automation/release` | `{"leaseId":"example-lease"}` |
+
+Managed capture and renewal timeouts are in milliseconds, up to 73 minutes.
+The provider fixes an absolute deadline of 24 hours and 73 minutes from
+capture. Renewal cannot extend it. Test clients call the
+[coordinator API](coordinator.md), which also enforces the worker's own
+duration limit. Operators release coordinator leases through that API so it
+can confirm Appium cleanup before handing the device back.
+
+A successful release waits for the matching provider cleanup and its durable
+database receipt. STF keeps the latest release receipt for each device. Repeating
+that exact release with the original account can return the receipt after the
+device has changed owners. It leaves the current reservation intact.
 
 #### POST /user/devices/{serial}/remoteConnect
 
@@ -340,6 +415,63 @@ clientWithPromise.then(function(api) {
   // {"success":false,"description":"Device is not owned by you or is not available"}
 })
 ```
+
+#### GET /user/accessTokens
+
+Returns the titles of all valid access tokens for the authenticated user.
+
+```bash
+GET /api/v1/user/accessTokens
+```
+
+Using cURL:
+
+```bash
+curl -H "Authorization: Bearer YOUR-TOKEN-HERE" https://stf.example.org/api/v1/user/accessTokens
+```
+
+Using Node.js:
+
+```js
+clientWithPromise.then(function(api) {
+  return api.user.getUserAccessTokens()
+    .then(function(res) {
+      console.log(res.obj)
+      // { success: true, titles: [ 'token-1', 'token-2' ] }
+    })
+})
+.catch(function(err) {
+  console.log(err)
+})
+```
+
+#### Adb public keys
+
+An adb client gets into the devices you control through remote connect when its key is registered
+to you. These endpoints manage those keys, so automation that only has an access token can clean
+up after itself.
+
+| Method | Path | Body | Result |
+| --- | --- | --- | --- |
+| GET | `/api/v1/user/adbPublicKeys` | | Title and fingerprint of each of your keys |
+| POST | `/api/v1/user/adbPublicKeys` | `{"publickey":"<contents of adbkey.pub>","title":"ci-runner"}` | `200` with the key's title and fingerprint when it is yours (also when it already was), `409` when it belongs to another user, `400` when it can not be parsed |
+| DELETE | `/api/v1/user/adbPublicKeys/{fingerprint}` | | `200` when removed, `404` when you have no such key |
+
+```bash
+curl -X POST -H "Authorization: Bearer YOUR-TOKEN-HERE" -H "Content-Type: application/json" \
+  --data "{\"publickey\": \"$(cat ~/.android/adbkey.pub)\", \"title\": \"ci-runner\"}" \
+  https://stf.example.org/api/v1/user/adbPublicKeys
+
+curl -H "Authorization: Bearer YOUR-TOKEN-HERE" https://stf.example.org/api/v1/user/adbPublicKeys
+# {"success":true,"description":"Adb Public Keys Information",
+#  "adbPublicKeys":[{"title":"ci-runner","fingerprint":"8e:4f:...:1d"}]}
+
+curl -X DELETE -H "Authorization: Bearer YOUR-TOKEN-HERE" \
+  https://stf.example.org/api/v1/user/adbPublicKeys/8e:4f:...:1d
+```
+
+A removed key stops working for new adb connections right away. Connections that are already open
+stay open until they close or the device is released.
 
 ## Examples
 
@@ -448,11 +580,12 @@ var serial = process.argv.slice(2)[0]
 client.then(function(api) {
   return api.devices.getDeviceBySerial({
     serial: serial
-  , fields: 'serial,present,ready,using,owner'
+  , fields: 'serial,present,status,ready,using,owner,claimed,claimedByYou'
   }).then(function(res) {
       // check if device can be added or not
       var device = res.obj.device
-      if (!device.present || !device.ready || device.using || device.owner) {
+      if (!device.present || device.status !== 3 || !device.ready || device.using ||
+          device.owner || (device.claimed && !device.claimedByYou)) {
         console.log('Device is not available')
         return
       }

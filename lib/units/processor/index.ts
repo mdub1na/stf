@@ -10,9 +10,11 @@ import wirerouter from '../../wire/router.js'
 import wireutil from '../../wire/util.js'
 import db from '../../db/index.js'
 import dbapi from '../../db/api.js'
+import type {DeviceOwnershipWriteResult} from '../../db/api.js'
 import lifecycle from '../../util/lifecycle.js'
 import deviceutil from '../../util/deviceutil.js'
 import srv from '../../util/srv.js'
+import simchange from '../../util/simchange.js'
 import zmqutil from '../../util/zmqutil.js'
 import type {DeviceDocument, UserIdentity} from '../../types/stf.js'
 import type {WriteResult} from 'rethinkdb'
@@ -24,6 +26,8 @@ var adb = adbutil()
 interface ProcessorOptions {
   name?: string
   autoRestoreOwner: boolean
+  simChangeWebhookUrl?: string
+  simChangeWebhookSecret?: string
   endpoints: {
     appDealer: string[]
     devDealer: string[]
@@ -34,6 +38,11 @@ interface ProcessorOptions {
 export default db.ensureConnectivity(function(options: ProcessorOptions) {
   var log = logger.createLogger('processor')
 
+  // Kept empty when the feature is not configured, so the identity handler
+  // below behaves exactly as it did without it.
+  var simChangeWebhookUrl = options.simChangeWebhookUrl || ''
+  var simChangeWebhookSecret = options.simChangeWebhookSecret || ''
+
   if (options.name) {
     logger.setGlobalIdentifier(options.name)
   }
@@ -43,14 +52,28 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
   log.info('Automatic owner restore is %s', options.autoRestoreOwner ? 'on' : 'off')
 
   // App side
-  const ownershipUpdates = new Map<string, Promise<void>>()
-  function persistOwnership(serial: string, update: () => Promise<unknown>, publish: () => void) {
-    const pending = (ownershipUpdates.get(serial) || Promise.resolve())
-      .catch(() => {})
+  const ownershipWrites = new Map<string, Promise<void>>()
+  function persistOwnership(
+    serial: string, update: () => Promise<DeviceOwnershipWriteResult>, publish: () => void
+  ) {
+    const pending: Promise<void> = (ownershipWrites.get(serial) ?? Promise.resolve())
       .then(update)
-      .then(publish)
-    ownershipUpdates.set(serial, pending)
-    pending.catch(error => log.error('Failed to persist device ownership', error.stack))
+      .then(stats => {
+        if (stats.errors) {
+          throw new Error(String(stats.first_error))
+        }
+        if (stats.applied) {
+          publish()
+        }
+      })
+      .catch(error => log.error('Failed to persist device ownership', error))
+      .finally(() => {
+        if (ownershipWrites.get(serial) === pending) {
+          ownershipWrites.delete(serial)
+        }
+      })
+    ownershipWrites.set(serial, pending)
+    return pending
   }
 
   var appDealer = zmqutil.socket('dealer')
@@ -107,7 +130,13 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
       })
   }
 
-  function sendAutoGroup(deviceChannel: string | Buffer, user: UserIdentity, identifier: string) {
+  function sendAutoGroup(
+    deviceChannel: string | Buffer
+  , user: UserIdentity
+  , identifier: string
+  , usage?: string | null
+  , timeout?: number | null
+  ) {
     devDealer.send([
       deviceChannel
     , wireutil.envelope(new wire.AutoGroupMessage(
@@ -117,8 +146,35 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
         , user.group
         )
       , identifier
+      , usage || null
+      , timeout || null
       ))
     ])
+  }
+
+  // Not an unknown credential, so it must not be offered to the current group to confirm either
+  const KEPT = Symbol('kept for its previous user')
+
+  // A credential join must not hand a device that is kept for someone else to another user. Resolves
+  // to the user when they may have it, or to KEPT when the device is kept for someone else.
+  function unlessKeptForOther<T extends {email: string}>(
+    serial: string
+  , user: T | null | undefined
+  ) {
+    if (!user) {
+      return Promise.resolve(user)
+    }
+    return dbapi.loadDeviceBySerial(serial)
+      .then(function(device) {
+        if (deviceutil.isClaimedForOther(device, user.email, Date.now())) {
+          log.info('Not giving device "%s" to "%s": it is kept for its previous user'
+          , serial
+          , user.email
+          )
+          return KEPT
+        }
+        return user
+      })
   }
 
   // Hands a device that only left to reboot back to whoever was using it, by replaying the join
@@ -152,7 +208,9 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
 
         log.important('Restoring device "%s" to "%s"', device.serial, user.email)
 
-        return sendAutoGroup(deviceChannel, user, claim.usage || '')
+        // The identifier names the credential an autojoin listener is waiting for. A restore has
+        // none, and an empty one never matches a pending ADB or VNC authorization.
+        return sendAutoGroup(deviceChannel, user, '', claim.usage, claim.timeout)
       })
       .catch(function(err) {
         log.error(
@@ -287,6 +345,12 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
     .on(wire.JoinGroupByAdbFingerprintMessage, function(channel, message) {
       dbapi.lookupUserByAdbFingerprint(message.fingerprint)
         .then(function(user) {
+          return unlessKeptForOther(message.serial, user)
+        })
+        .then(function(user) {
+          if (user === KEPT) {
+            return
+          }
           if (user) {
             sendAutoGroup(channel, user, message.fingerprint)
             if (message.publicKey) {
@@ -315,6 +379,12 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
     .on(wire.JoinGroupByVncAuthResponseMessage, function(channel, message) {
       dbapi.lookupUserByVncAuthResponse(message.response, message.serial)
         .then(function(user) {
+          return unlessKeptForOther(message.serial, user)
+        })
+        .then(function(user) {
+          if (user === KEPT) {
+            return
+          }
           if (user) {
             sendAutoGroup(channel, user, message.response)
           }
@@ -345,21 +415,63 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
       appDealer.send([channel, data])
     })
     .on(wire.JoinGroupMessage, function(channel, message, data) {
-      persistOwnership(message.serial, () =>
-        dbapi.setDeviceOwner(message.serial, message.owner, message.leaseId)
-          .then(() => message.usage ? dbapi.setDeviceUsage(message.serial, message.usage) : null)
+      // Forward only after the ownership commit so the app can read the resulting row.
+      return persistOwnership(message.serial, () =>
+        dbapi.setDeviceOwner(
+          message.serial, message.owner, message.usage, message.leaseId, message.timeout
+        )
       , () => appDealer.send([channel, data]))
     })
     .on(wire.LeaveGroupMessage, function(channel, message, data) {
-      persistOwnership(message.serial, () => dbapi.unsetDeviceOwner(message.serial)
-        .then(() => dbapi.unsetDeviceUsage(message.serial))
+      // A recorded early Leave does not change the current owner.
+      return persistOwnership(message.serial, () =>
+        dbapi.releaseDeviceOwner(message.serial, message.owner, message.leaseId, message.reason)
       , () => appDealer.send([channel, data]))
     })
     .on(wire.DeviceLogMessage, function(channel, message, data) {
       appDealer.send([channel, data])
     })
     .on(wire.DeviceIdentityMessage, function(channel, message, data) {
-      dbapi.saveDeviceIdentity(message.serial, message)
+      if (simChangeWebhookUrl) {
+        // The event is built from the write itself: with two processors
+        // racing on the same serial, reading the device before the write
+        // could emit the same change twice or miss the reverse one.
+        dbapi.saveDeviceIdentity(message.serial, message)
+          .then(function(stats) {
+            var change = stats.changes && stats.changes[0] ?
+              stats.changes[0] : null
+            if (!change || !change.new_val) {
+              return null
+            }
+            var event = simchange.buildSimChangeEvent(
+              change.old_val || null
+            , change.new_val
+            )
+            if (event) {
+              log.important(
+                'SIM card change ("%s") detected on device "%s"'
+              , event.change
+              , message.serial
+              )
+              return simchange.sendSimChangeEvent(
+                simChangeWebhookUrl
+              , simChangeWebhookSecret
+              , event
+              )
+            }
+            return null
+          })
+          .catch(function(err) {
+            log.error(
+              'Unable to process the SIM card change of device "%s"'
+            , message.serial
+            , err.stack
+            )
+          })
+      }
+      else {
+        dbapi.saveDeviceIdentity(message.serial, message)
+      }
       appDealer.send([channel, data])
     })
     .on(wire.DevicePropertiesMessage, function(channel, message, data) {
@@ -373,15 +485,14 @@ export default db.ensureConnectivity(function(options: ProcessorOptions) {
       appDealer.send([channel, data])
     })
     .on(wire.TransactionDoneMessage, function(channel, message, data) {
-      const pending = ownershipUpdates.get(message.source)
-      if (pending) {
-        pending.then(() => appDealer.send([channel, data]))
-          .catch(() => appDealer.send([channel, wireutil.reply(message.source)
-            .fail('Ownership persistence failed')]))
-      }
-      else {
+      // Keep group.invite and group.kick replies behind local ownership commits and events.
+      if (!ownershipWrites.size) {
         appDealer.send([channel, data])
+        return
       }
+      Promise.all(ownershipWrites.values()).then(function() {
+        appDealer.send([channel, data])
+      })
     })
     .on(wire.DeviceLogcatEntryMessage, function(channel, message, data) {
       appDealer.send([channel, data])

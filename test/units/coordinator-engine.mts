@@ -729,7 +729,8 @@ describe('coordinator session isolation and uncertain cleanup', () => {
       const {allocate, create} = await fixture({}, farm)
       const lease = await allocate({platform})
       if (platform === 'iOS') {
-        await rejectCode(create(lease.id, {'appium:skipLogcatCapture': true}), 'invalid_capabilities', 400)
+        await rejectCode(create(lease.id, {'appium:skipLogcatCapture': true}),
+          'invalid_capabilities', 400)
         assert.equal(farm.webdriverCalls.length, 0)
       }
       await create(lease.id, {platformName: platform.toUpperCase()})

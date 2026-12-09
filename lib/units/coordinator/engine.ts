@@ -1076,7 +1076,8 @@ export class Coordinator {
     const alwaysMatch = capabilities.alwaysMatch || {}
     const firstMatch = capabilities.firstMatch?.[0] || {}
     const skipLogcatCapability = 'appium:skipLogcatCapture'
-    if (Object.hasOwn(alwaysMatch, skipLogcatCapability) && Object.hasOwn(firstMatch, skipLogcatCapability)) {
+    if (Object.hasOwn(alwaysMatch, skipLogcatCapability) &&
+        Object.hasOwn(firstMatch, skipLogcatCapability)) {
       throw new CoordinatorError(400, 'invalid_capabilities',
         'The logcat capture capability must not be specified twice')
     }

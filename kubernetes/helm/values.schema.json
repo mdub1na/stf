@@ -177,7 +177,11 @@
             "app": {
               "type": "object",
               "properties": {
-                "image": { "$ref": "#/definitions/imageOverride" }
+                "image": { "$ref": "#/definitions/imageOverride" },
+                "adbTunnelGatewayUrl": {
+                  "type": "string",
+                  "pattern": "^https?://[^\\s/?#@]+/?$"
+                }
               }
             }
           }

@@ -98,6 +98,7 @@ core:
     requests: {cpu: 25m, memory: 128Mi}
     limits: {cpu: '1', memory: 1Gi}
   # Per-component pod/container overrides, e.g. units.api.resources or units.app.image.
+  # Set units.app.adbTunnelGatewayUrl to the private ADB gateway origin to enable the ADB badge.
   units: {}
 android:
   adbImage: devicefarmer/adb:latest

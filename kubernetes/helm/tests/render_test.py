@@ -53,6 +53,17 @@ class ChartTest(unittest.TestCase):
         render({'session': {'existingSecret': ''}}, failure='existingSecret')
         render({'publicOrigin': 'https://stf.example.com/path'}, failure='publicOrigin')
 
+    def test_adb_tunnel_gateway_url_only_changes_the_app(self):
+        url = 'http://adb-gateway.example.com:8080'
+        values = {'core': {'units': {'app': {'adbTunnelGatewayUrl': url}}}}
+        items = render(values)
+        app = obj(items, 'Deployment', 'stf-app')
+        env = app['spec']['template']['spec']['containers'][0]['env']
+        env.remove({'name': 'STF_ADB_TUNNEL_GATEWAY_URL', 'value': url})
+        self.assertEqual(items, render())
+        values['core']['units']['app']['adbTunnelGatewayUrl'] = url + '/internal/v1/active'
+        render(values, failure='adbTunnelGatewayUrl')
+
     def test_maestro_coordinator_uses_release_services_and_persistent_singleton(self):
         values = {
             'coordinator': {'enabled': True, 'existingSecret': 'lease-credentials', 'maxParallel': 8},

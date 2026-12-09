@@ -283,7 +283,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            io.stf.upstream.revision=7e65d46f36c7e3cb5a3a5a8238a2685de07a544c
+            io.stf.upstream.revision=a2112666020cfc260153ce75441c1267e4bc4835
           build-args: SECURITY_UPDATES_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           provenance: false
           cache-from: type=gha,scope=stf-farm-${{ matrix.component }}-amd64
@@ -292,13 +292,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$COMPONENT" == runtime ]]; then
+            test "$(docker run --rm --network none "$IMAGE" stf --version)" = '3.11.0'
             docker run --rm --network none "$IMAGE" stf api --help
             docker run --rm --network none "$IMAGE" stf app --help
             docker run --rm --network none "$IMAGE" stf coordinator --help
             docker run --rm --network none "$IMAGE" stf ios-provider --help
             docker run --rm --network none "$IMAGE" node -e '
               const {existsSync, readFileSync} = require("node:fs");
-              const files = ["lib/units/api/swagger/api_v1.yaml", "lib/units/app/middleware/adb-tunnel-status.js", "res/build/entry/app.entry.js"];
+              const files = ["lib/units/api/swagger/api_v1.yaml", "lib/units/app/middleware/adb-tunnel-status.js", "lib/units/app/middleware/entry-static.js", "res/auth/oauth2/views/index.pug", "res/build/entry/app.entry.js"];
               if (!files.every(existsSync) || !readFileSync(files[0], "utf8").includes("adbReservation")) process.exit(1);'
           else
             docker run --rm --network none "$IMAGE" node tools/ios-prototype/main.mts --help

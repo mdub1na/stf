@@ -102,6 +102,8 @@ core:
   units: {}
 android:
   adbImage: devicefarmer/adb:latest
+  # Optional image override for Android providers only.
+  # providerImage: {repository: example.org/stf, tag: v1}
   # One entry per USB host/ADB pool. No USB access is enabled by default.
   providers: []
   # - name: android-a

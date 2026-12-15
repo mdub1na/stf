@@ -55,6 +55,7 @@
     "android": {
       "type": "object",
       "properties": {
+        "providerImage": { "$ref": "#/definitions/imageOverride" },
         "providers": {
           "type": "array",
           "items": {

@@ -569,6 +569,11 @@
     "messaging": {
       "type": "object",
       "properties": {
+        "tcpKeepaliveIdleSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32767
+        },
         "app": {
           "type": "object",
           "properties": {

@@ -66,6 +66,7 @@ Keep installation values in an environment-specific file outside the STF checkou
 | `core.nodeSelector`, `core.units` | Core scheduling and per-unit overrides |
 | `core.units.app.image` | Optional image override for the browser-facing STF app only |
 | `ports.http`, `messaging.app`, `messaging.dev` | HTTP and ZeroMQ ports; override when adopting existing endpoints |
+| `messaging.tcpKeepaliveIdleSeconds` | Seconds before the first TCP keepalive probe on idle ZeroMQ clients (default `60`). Use a value below the network's idle timeout to keep command subscriptions reachable between sessions. Set `0` to disable probes. |
 | `proxy.containerPort`, `proxy.service.port` | Proxy listener and Service ports |
 | `migration.enabled`, `migration.revision` | Migration gate and explicit rerun revision |
 | `bootstrap.adminName`, `bootstrap.adminEmail` | Optional explicit root-owner overrides; empty values preserve an existing owner |

@@ -78,6 +78,9 @@ spec:
           command: {{ toJson (prepend $args "stf") }}
           env:
             {{- include "stf.env" $r | nindent 12 }}
+            {{- if has $component (list "processor" "reaper" "groups-engine" "api" "websocket") }}
+            {{- include "stf.zmqKeepaliveEnv" $r | nindent 12 }}
+            {{- end }}
             {{- if and (eq $component "app") $unit.adbTunnelGatewayUrl }}
             - {name: STF_ADB_TUNNEL_GATEWAY_URL, value: {{ $unit.adbTunnelGatewayUrl | quote }}}
             {{- end }}

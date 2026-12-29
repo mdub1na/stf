@@ -42,7 +42,7 @@ describe('Provider', function() {
   beforeEach(async function() {
     push = fakeSocket()
     sub = fakeSocket()
-    tracker = new EventEmitter()
+    tracker = Object.assign(new EventEmitter(), {end: sinon.spy()})
     procs = []
     cleanup = null
     sinon.stub(zmqutil, 'socket').callsFake(function(type: string) {
@@ -53,7 +53,8 @@ describe('Provider', function() {
       cleanup = fn
     })
     sinon.stub(adbkit.Adb, 'createClient').returns({
-      trackDevices: function() {
+      options: {}
+    , trackDevices: function() {
         return Promise.resolve(tracker)
       }
     } as unknown as ReturnType<typeof adbkit.Adb.createClient>)
@@ -81,6 +82,7 @@ describe('Provider', function() {
 
     // Let the provider attach its listeners to the tracker
     await wait(10)
+    tracker.emit('changeSet')
   })
 
   afterEach(async function() {

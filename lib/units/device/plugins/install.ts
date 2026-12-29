@@ -2,36 +2,42 @@
 // Copyright © 2024 contains code contributed by Orange SA, authors: Denis Barbaron - Licensed under the Apache license 2.0
 //
 
-import stream from 'stream'
-import url from 'url'
+import {randomUUID} from 'node:crypto'
+import {text} from 'node:stream/consumers'
 import util from 'util'
 
 import syrup from '@devicefarmer/stf-syrup'
-import request from '@cypress/request'
 import Promise from 'bluebird'
 
 import logger from '../../../util/logger.js'
 import wire from '../../../wire/index.js'
 import wireutil from '../../../wire/util.js'
 import promiseutil from '../../../util/promiseutil.js'
-type PushTransfer = import('@devicefarmer/adbkit/dist/src/adb/sync/pushtransfer.js').default
 import type {Adb, DevicePluginOptions, Router, ZmqSocket} from '../../../types/device-plugins.js'
 import adbSyrup from '../support/adb.js'
 import routerSyrup from '../support/router.js'
 import pushSyrup from '../support/push.js'
+import {pushFromStorage, type StoragePushError as InstallError} from './util/storage-push.js'
 
-// How long a transfer may go without a byte from storage or a progress report from adb.
-const STALL_TIMEOUT = 60000
-
-interface InstallError extends Error {
-  code?: string
+interface Launcher {
+  name: string
+  enabled?: boolean | string
 }
 
 interface ApkManifest {
   package: string
-  application: {
-    launcherActivities: Array<{name: string}>
+  application?: {
+    launcherActivities?: Launcher[]
   }
+}
+
+const mainAction = 'android.intent.action.MAIN'
+const launcherCategory = 'android.intent.category.LAUNCHER'
+
+// Compare bare, relative and fully qualified names in Android's short component format.
+function component(pkg: string, name: string) {
+  const shortName = name.startsWith(pkg + '.') ? name.slice(pkg.length) : name
+  return pkg + '/' + (shortName.includes('.') ? shortName : '.' + shortName)
 }
 
 // The error codes are available at https://github.com/android/
@@ -53,6 +59,37 @@ export default syrup.serial()
   ) {
     var log = logger.createLogger('device:plugins:install')
 
+    async function findLauncher(pkg: string, launchers: Launcher[]) {
+      // An update can keep an icon enabled on the device that is disabled in the APK.
+      let output: string
+      try {
+        const stream = await adb.client.getDevice(options.serial).shell([
+          'cmd', 'package', 'query-activities', '--components'
+        , '-a', mainAction, '-c', launcherCategory, '-p', pkg
+        ], {signal: AbortSignal.timeout(3000)})
+        output = (await text(stream)).trim()
+      }
+      catch (err) {
+        log.warn('Unable to query launcher activities for "%s": %s', pkg, err)
+        output = ''
+      }
+
+      const lines = output.split(/\r?\n/).map(line => line.trim())
+      const active = new Set<string>()
+      for (const line of lines) {
+        const match = /^([^/\s]+)\/([^/\s]+)$/.exec(line)
+        if (match) {
+          active.add(component(match[1]!, match[2]!))
+        }
+      }
+      // Older versions of Android lack query-activities. Only use manifest defaults
+      // when the query was unavailable, never to override a device's answer.
+      if (!active.size && !lines.includes('No activities found')) {
+        return launchers.find(activity => activity.enabled !== false)
+      }
+      return launchers.find(activity => active.has(component(pkg, activity.name)))
+    }
+
     router.on(wire.InstallMessage, function(channel, message) {
       var manifest: ApkManifest = JSON.parse(message.manifest!)
       var pkg = manifest.package
@@ -60,6 +97,33 @@ export default syrup.serial()
       log.info('Installing package "%s" from "%s"', pkg, message.href)
 
       var reply = wireutil.reply(options.serial)
+
+      // Installs can run at the same time, so each one needs its own file.
+      var target = util.format('/data/local/tmp/_app-%s.apk', randomUUID())
+      // Whether a push may have left the APK on the device. installRemote()
+      // removes it after a successful install. It usually does after a failed
+      // one too, but not if it never reached the device, and rm -f is cheap.
+      var onDevice = false
+
+      function installRemote(apk: string) {
+        return adb.installRemote(options.serial, apk)
+          .then(function(result) {
+            onDevice = false
+            return result
+          })
+      }
+
+      function removeApp() {
+        if (!onDevice) {
+          return
+        }
+        return adb.shell(options.serial, ['rm', '-f', target])
+          .then(adb.util.readAll)
+          .timeout(10000)
+          .catch(function(err: Error) {
+            log.warn('Unable to remove "%s" from the device: %s', target, err.message)
+          })
+      }
 
       function sendProgress(data: string, progress: number) {
         push.send([
@@ -71,203 +135,32 @@ export default syrup.serial()
       // The retry after an uninstall pushes the APK again without progress
       // reports: the installing_app ticks are already running by then.
       function pushApp(reportProgress = true) {
-        var resolve_!: (value: string) => void, reject_!: (err: Error) => void
-          , source!: stream.Transform
-        var promise = new Promise<string>(function(resolve, reject) {
-          resolve_ = resolve
-          reject_ = reject
-        })
-        // The download can fail before adb.push() hands over the transfer.
-        promise.catch(function() {})
-
-        function downloadFailed(err: InstallError) {
-          log.error('Downloading "%s" for the device failed: %s', message.href, err.message)
-          err.code = err.code && /^INSTALL_/.test(err.code) ? err.code : 'INSTALL_ERROR_DOWNLOAD'
-          reject_(err)
-        }
-
-        var href = url.resolve(options.storageUrl, message.href)
-        var req = request({
-          url: href
-        })
-
-        // We need to catch the Content-Length on the fly or we risk
-        // losing some of the initial chunks.
-        var contentLength: number | null = null // NaN when storage sends none
-        req.on('response', function(res) {
-          var status = res.statusCode || 0
-          if (status < 200 || status >= 300) {
-            // Don't push an error page to the device as the APK.
-            req.abort()
-            downloadFailed(new Error(util.format('Storage responded %d to %s', status, href)))
-            return
-          }
-          contentLength = parseInt(res.headers['content-length'] as string, 10)
-          // A connection that drops mid-body may not emit an error.
-          res.on('close', function() {
-            if (!res.complete) {
-              source.destroy(new Error(util.format('Connection to %s closed early', href)))
+        onDevice = true
+        return pushFromStorage({
+          adb
+        , serial: options.serial
+        , storageUrl: options.storageUrl
+        , href: message.href
+        , target
+        , log
+        , downloadErrorCode: 'INSTALL_ERROR_DOWNLOAD'
+        , onProgress: function(transferred, contentLength) {
+            if (contentLength && reportProgress) {
+              // Progress 0% to 50%
+              sendProgress(
+                'pushing_app'
+              , 50 * Math.max(0, Math.min(1, transferred / contentLength))
+              )
             }
-          })
-        })
-
-        var target = '/data/local/tmp/_app.apk'
-        var downloaded = 0
-        var downloadDone = false
-        var transferred = 0
-        var stall: {timer?: NodeJS.Timeout, over?: boolean} = {}
-        var finishIfComplete = function() {}
-
-        // Whatever happens to the download or the device, a transfer that stops moving
-        // must not leave the install waiting for ever.
-        function noteActivity() {
-          clearTimeout(stall.timer)
-          if (stall.over) {
-            return
-          }
-          stall.timer = setTimeout(function() {
-            reject_(new Promise.TimeoutError('Transfer of "' + target + '" stalled'))
-          }, STALL_TIMEOUT)
-        }
-
-        function stopWatchingForStall() {
-          stall.over = true
-          clearTimeout(stall.timer)
-        }
-        promise.then(stopWatchingForStall, stopWatchingForStall)
-
-        // A failed install must not leave the download running.
-        promise.catch(function() {
-          req.abort()
-          source.destroy()
-        })
-
-        // Not Readable.wrap(): it destroys the wrapper as soon as the request closes, which
-        // drops an APK that finished downloading before adbkit started reading it.
-        source = new stream.Transform({
-          transform: function(chunk: Buffer, encoding, callback) {
-            downloaded += chunk.length
-            noteActivity()
-            callback(null, chunk)
-          }
-        , flush: function(callback) {
-            var truncated = Number.isFinite(contentLength) && contentLength !== downloaded
-            if (downloaded === 0 || truncated) {
-              callback(new Error(util.format(
-                'Storage sent %d of %s bytes of %s', downloaded, contentLength || 'some', href)))
-              return
-            }
-            downloadDone = true
-            finishIfComplete()
-            callback()
           }
         })
-        req.on('error', function(err: Error) {
-          source.destroy(err)
-        })
-        source.on('error', downloadFailed)
-        req.pipe(source)
-
-        return adb.push(options.serial, source, target)
-          .timeout(10000)
-          .then(function(transfer) {
-            function endListener() {
-              resolve_(target)
-            }
-
-            var waitingForDeviceFile = false
-            function waitForDeviceFile(size: number) {
-              if (waitingForDeviceFile) {
-                return
-              }
-              waitingForDeviceFile = true
-              var deadline = Date.now() + 60000
-              var lastSize = -1
-              ;(function check() {
-                adb.stat(options.serial, target)
-                  .then(function(fileStats) {
-                    if (fileStats.size === size) {
-                      endListener()
-                    }
-                    else if (fileStats.size !== lastSize) {
-                      // The device is still writing, so the transfer has not stalled.
-                      lastSize = fileStats.size
-                      noteActivity()
-                      setTimeout(check, 250)
-                    }
-                    else if (Date.now() > deadline) {
-                      reject_(new Error(
-                        'Device has ' + fileStats.size + ' of ' + size + ' bytes of ' + target))
-                    }
-                    else {
-                      setTimeout(check, 250)
-                    }
-                  })
-                  .catch(function(err: Error) {
-                    if (Date.now() > deadline) {
-                      reject_(err)
-                    }
-                    else {
-                      setTimeout(check, 250)
-                    }
-                  })
-              })()
-            }
-
-            // 'end' never fires on Node >= 16, and bytesTransferred counts bytes handed to adb, not
-            // bytes written on the device: once the whole download is handed over, wait for the
-            // file to reach its full size before installing it. The size comes from the download
-            // itself, as storage may not send a Content-Length.
-            finishIfComplete = function() {
-              if (downloadDone && transferred >= downloaded) {
-                waitForDeviceFile(downloaded)
-              }
-            }
-
-            function progressListener(stats: PushTransfer['stats']) {
-              transferred = stats.bytesTransferred
-              noteActivity()
-              if (contentLength && reportProgress) {
-                // Progress 0% to 50%
-                sendProgress(
-                  'pushing_app'
-                , 50 * Math.max(0, Math.min(1, transferred / contentLength))
-                )
-              }
-              finishIfComplete()
-            }
-
-            function errorListener(err: Error) {
-              reject_(err)
-            }
-
-            transfer.on('progress', progressListener)
-            transfer.on('error', errorListener)
-            transfer.on('end', endListener)
-            transferred = transfer.stats.bytesTransferred
-            noteActivity()
-            finishIfComplete()
-
-            return promise
-              .catch(function(err) {
-                // Stop feeding the device, or the push waits for the aborted download forever.
-                transfer.cancel()
-                throw err
-              })
-              .finally(function() {
-                transfer.removeListener('progress', progressListener)
-                transfer.removeListener('end', endListener)
-                // Keep the 'error' listener: a late error from the aborted
-                // download would otherwise be emitted with no listener and throw.
-              })
-          })
       }
 
       function reinstall(apk: string) {
         return adb.uninstall(options.serial, pkg)
           .timeout(15000)
           .then(function() {
-            return adb.installRemote(options.serial, apk)
+            return installRemote(apk)
               .timeout(60000 * 5)
           })
       }
@@ -282,7 +175,7 @@ export default syrup.serial()
 
           sendProgress('installing_app', guesstimate)
           return promiseutil.periodicNotify(
-              adb.installRemote(options.serial, apk)
+              installRemote(apk)
                 .timeout(60000 * 5)
                 .catch(function(err) {
                   switch (err.code) {
@@ -312,40 +205,25 @@ export default syrup.serial()
               }
             )
         })
-        .then<boolean | void>(function() {
-          if (message.launch) {
-            if (manifest.application.launcherActivities.length) {
-              var activityName = manifest.application.launcherActivities[0]!.name
-
-              // According to the AndroidManifest.xml documentation the dot is
-              // required, but actually it isn't.
-              if (activityName.indexOf('.') === -1) {
-                activityName = util.format('.%s', activityName)
-              }
-
-              var launchActivity = {
-                action: 'android.intent.action.MAIN'
-              , component: util.format(
-                  '%s/%s'
-                , pkg
-                , activityName
-                )
-              , category: ['android.intent.category.LAUNCHER']
-              , flags: 0x10200000
-              }
-
-              log.info(
-                'Launching activity with action "%s" on component "%s"'
-              , launchActivity.action
-              , launchActivity.component
-              )
-              // Progress 90%
-              sendProgress('launching_app', 90)
-              return adb.startActivity(options.serial, launchActivity)
-                .timeout(30000)
-            }
+        .then(async function() {
+          const launchers = manifest.application?.launcherActivities
+          if (!message.launch || !launchers?.length) {
+            return
           }
-          return Promise.resolve()
+          const activity = await findLauncher(pkg, launchers)
+          if (!activity) {
+            return
+          }
+          const launchComponent = component(pkg, activity.name)
+          log.info('Launching activity with action "%s" on component "%s"',
+            mainAction, launchComponent)
+          sendProgress('launching_app', 90)
+          await adb.startActivity(options.serial, {
+            action: mainAction
+          , component: launchComponent
+          , category: [launcherCategory]
+          , flags: 0x10200000
+          }).timeout(30000)
         })
         .then(function() {
           push.send([
@@ -378,6 +256,7 @@ export default syrup.serial()
           , reply.fail('INSTALL_ERROR_UNKNOWN')
           ])
         })
+        .finally(removeApp)
     })
 
     router.on(wire.UninstallMessage, function(channel, message) {
